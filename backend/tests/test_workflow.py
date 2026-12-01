@@ -1,0 +1,106 @@
+from decimal import Decimal
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+
+from app import db, main
+from app.services.quantities import canonical, parse_amount
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    engine = db.make_engine(f"sqlite:///{tmp_path / 'test.sqlite3'}")
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(main, "engine", engine)
+    command.upgrade(Config("alembic.ini"), "head")
+    with TestClient(main.app) as test_client:
+        yield test_client
+    engine.dispose()
+
+
+def post(client, path, data, status=201):
+    response = client.post("/api/v1" + path, json=data)
+    assert response.status_code == status, response.text
+    return response.json()
+
+
+def get(client, path):
+    response = client.get("/api/v1" + path)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_quantities():
+    assert parse_amount("1 1/2") == Decimal("1.5")
+    assert parse_amount("1/0") is None
+    assert parse_amount("3–4") is None
+    assert canonical("1", "oz") == ("g", Decimal("28.349523125"))
+    assert canonical("1", "fl oz") == ("mL", Decimal("29.5735295625"))
+
+
+def test_weekly_workflow(client):
+    day = "2026-12-01"
+    first = post(client, "/inventory", {"name": "spinach", "amount": "8", "unit": "oz",
+                   "purchased": day, "expires": "2026-12-03"})
+    ids = []
+    for title, amount in [("Pasta", "12"), ("Salad", "8")]:
+        data = {"title": title, "servings": "2",
+                "ingredients": [{"name": "Spinach", "amount": amount, "unit": "oz"}]}
+        recipe = post(client, "/recipes", data)
+        meal = post(client, "/planned-meals", {"date": day, "slot": "Dinner", "recipe_id": recipe["id"], "servings": "2"})
+        ids.append(meal["id"])
+        response = client.put(f"/api/v1/recipes/{recipe['id']}", json={**data, "title": title + " edited"})
+        assert response.status_code == 200
+    window = {"start": "2026-11-30", "end": "2026-12-06", "save": True}
+    generated = post(client, "/shopping-lists/generate", window, 200)
+    row = generated["items"][0]
+    assert row["recipes"] == ["Pasta", "Salad"]
+    assert Decimal(row["remaining"]) == canonical("12", "oz")[1]
+    assert generated["unknown_count"] == 1
+    listed = get(client, "/shopping-list")[0]
+
+    purchase = {"name": "spinach", "line_cents": 600, "quantity": "3", "package_size": "5",
+                "unit": "oz", "inventory": True, "list_id": listed["id"], "category": "Produce"}
+    trip = {"key": "trip", "store": "Trader Joe's", "date": day, "items": [purchase],
+            "tax_cents": 30, "discount_cents": 10, "total_cents": 620}
+    post(client, "/shopping-trips", {**trip, "items": [{**purchase, "list_id": 999}]}, 404)
+    assert len(get(client, "/inventory")) == 1
+    assert not get(client, "/shopping-trips")
+    post(client, "/shopping-trips", {**trip, "total_cents": 600}, 422)
+    saved = post(client, "/shopping-trips", trip)
+    assert post(client, "/shopping-trips", trip) == saved
+    assert len(get(client, "/inventory")) == 2
+    assert get(client, "/shopping-list") == []
+    assert get(client, "/analytics/price-history?name=spinach")[0]["latest_cents"] == 200
+
+    use = get(client, f"/planned-meals/{ids[0]}/deductions?servings=2")
+    action = {"key": "cook", "meal_id": ids[0], "servings": "2", "deductions": use["items"]}
+    failed = {**action, "deductions": use["items"] + [{"name": "missing", "amount": "1", "unit": "each"}]}
+    post(client, "/cooking-events", failed, 409)
+    assert Decimal(get(client, "/inventory")[0]["remaining"]) == Decimal(first["remaining"])
+    event = post(client, "/cooking-events", action)
+    assert post(client, "/cooking-events", action) == event
+    assert event["deductions"][0]["lot_id"] == first["id"]
+    assert len(get(client, "/inventory")) == 1
+    assert post(client, "/shopping-lists/generate", {**window, "save": False}, 200)["items"] == []
+    post(client, f"/cooking-events/{event['id']}/reverse", None, 200)
+    assert get(client, "/inventory") == [first, get(client, "/inventory")[1]]
+    assert get(client, f"/meal-plans?week={day}")[0]["snapshot"]["title"] == "Pasta"
+    assert get(client, "/meal-plans?week=2026-12-08") == []
+    post(client, "/budgets", {"period": "week", "date": day, "cents": 1000}, 200)
+    analytics = get(client, "/analytics/spending?start=2026-11-30&end=2026-12-06")
+    assert analytics["remaining_cents"] == 380
+    assert sum(analytics["categories"].values()) == analytics["total_cents"] == 620
+
+
+def test_suggestions(client):
+    for title in ("Zucchini bowl", "A bowl"):
+        post(client, "/recipes", {"title": title, "servings": "1", "minutes": 10,
+             "ingredients": [{"name": "egg", "amount": "1", "unit": "each"}]})
+    params = {"today": "2026-12-01", "start": "2026-11-30", "end": "2026-12-06"}
+    ranked = post(client, "/recommendations/recipes", params, 200)
+    assert [item["title"] for item in ranked] == ["A bowl", "Zucchini bowl"]
+    assert post(client, "/recommendations/recipes", {**params, "excluded": ["eggs"]}, 200) == []
+    assert post(client, "/recommendations/recipes", {**params, "max_minutes": 5}, 200) == []

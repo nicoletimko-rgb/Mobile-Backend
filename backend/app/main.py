@@ -1,0 +1,488 @@
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from . import schemas as s
+from .db import Budget, Cooking, Lot, Meal, Recipe, ShoppingItem, StockEvent, Trip, engine
+from .services.quantities import canonical, demand, normalize, stock_totals
+from .services.recommendations import rank
+
+app = FastAPI(title="From Scratch", version="0.1.0", openapi_url="/api/v1/openapi.json")
+API = "/api/v1"
+
+
+@app.exception_handler(HTTPException)
+async def http_error(request: Request, error: HTTPException):
+    return JSONResponse(status_code=error.status_code,
+                        content={"code": f"http_{error.status_code}", "message": error.detail})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, error: RequestValidationError):
+    fields = [{"field": ".".join(map(str, item["loc"])), "message": item["msg"]}
+              for item in error.errors()]
+    return JSONResponse(status_code=422, content={"code": "invalid_input",
+                        "message": fields[0]["message"], "fields": fields})
+
+
+@app.exception_handler(ValueError)
+async def value_error(request: Request, error: ValueError):
+    return JSONResponse(status_code=422, content={"code": "invalid_value", "message": str(error)})
+
+
+def session():
+    with Session(engine) as db:
+        yield db
+
+
+def writer(db=Depends(session)):
+    # SQLite takes the write lock before any idempotency or stock reads.
+    db.execute(text("BEGIN IMMEDIATE"))
+    return db
+
+
+def find(db, model, identifier):
+    item = db.get(model, identifier)
+    if item is None:
+        raise HTTPException(404, "Record not found.")
+    return item
+
+
+def serialize(row):
+    return {column.name: getattr(row, column.name) for column in row.__table__.columns}
+
+
+def record(row):
+    return {"id": row.id, **row.data}
+
+
+def stock_change(db, lot, amount, kind, source=None):
+    balance = Decimal(lot.remaining) + amount
+    if balance < 0:
+        raise HTTPException(409, f"Only {lot.remaining} {lot.unit} of {lot.name} is available.")
+    lot.remaining = str(balance)
+    db.add(StockEvent(lot_id=lot.id, amount=str(amount), kind=kind, source=source,
+                      created=datetime.now(timezone.utc).isoformat()))
+
+
+def add_lot(db, name, amount, unit, location, purchased, expires=None, trip_id=None):
+    if expires and expires < purchased:
+        raise ValueError("Expiration precedes the purchase date.")
+    unit, amount = canonical(amount, unit)
+    if amount <= 0:
+        raise ValueError("Quantity is too small.")
+    lot = Lot(name=name.strip(), ingredient=normalize(name), unit=unit, remaining="0",
+              location=location, purchased=purchased, expires=expires, trip_id=trip_id)
+    db.add(lot)
+    db.flush()
+    stock_change(db, lot, amount, "purchase" if trip_id else "correction")
+    return lot
+
+
+@app.get(API + "/health")
+def health(db=Depends(session)):
+    db.execute(select(Budget.id).limit(1))
+    return {"status": "ok"}
+
+
+@app.get(API + "/inventory")
+def inventory(q: str = "", include_empty: bool = False, db=Depends(session)):
+    lots = db.scalars(select(Lot).order_by(Lot.location, Lot.name, Lot.id))
+    search = normalize(q) if q.strip() else ""
+    return [serialize(lot) for lot in lots if (include_empty or Decimal(lot.remaining) > 0)
+            and (search in lot.ingredient or search in lot.name.casefold())]
+
+
+@app.post(API + "/inventory", status_code=201)
+def create_stock(body: s.StockIn, db=Depends(writer)):
+    lot = add_lot(db, **body.model_dump())
+    result = serialize(lot)
+    db.commit()
+    return result
+
+
+@app.post(API + "/inventory/{identifier}/adjustments")
+def adjust_stock(identifier: int, body: s.Adjustment, db=Depends(writer)):
+    if body.kind != "correction" and body.amount >= 0:
+        raise ValueError("Use and discard adjustments must remove stock.")
+    lot = find(db, Lot, identifier)
+    stock_change(db, lot, body.amount, body.kind)
+    result = serialize(lot)
+    db.commit()
+    return result
+
+
+@app.get(API + "/recipes")
+def recipes(q: str = "", db=Depends(session)):
+    rows = [record(row) for row in db.scalars(select(Recipe))
+            if not row.data["archived"] and q.casefold() in row.data["title"].casefold()]
+    return sorted(rows, key=lambda row: row["title"].casefold())
+
+
+def recipe_data(body):
+    if not body.title.strip():
+        raise ValueError("Enter a recipe title.")
+    for item in body.ingredients:
+        normalize(item.name)
+    return body.model_dump(mode="json")
+
+
+@app.post(API + "/recipes", status_code=201)
+def create_recipe(body: s.RecipeIn, db=Depends(writer)):
+    row = Recipe(data=recipe_data(body))
+    db.add(row)
+    db.flush()
+    result = record(row)
+    db.commit()
+    return result
+
+
+@app.get(API + "/recipes/{identifier}")
+def get_recipe(identifier: int, db=Depends(session)):
+    return record(find(db, Recipe, identifier))
+
+
+@app.put(API + "/recipes/{identifier}")
+def edit_recipe(identifier: int, body: s.RecipeIn, db=Depends(writer)):
+    row = find(db, Recipe, identifier)
+    row.data = recipe_data(body)
+    result = record(row)
+    db.commit()
+    return result
+
+
+def week_start(day):
+    return day - timedelta(days=day.weekday())
+
+
+def meals_between(db, start, end):
+    if start > end or (end - start).days > 366:
+        raise ValueError("Choose a date range of up to 367 days.")
+    return list(db.scalars(select(Meal).where(Meal.date.between(start, end)).order_by(Meal.date, Meal.id)))
+
+
+@app.get(API + "/meal-plans")
+def meals(week: date, db=Depends(session)):
+    start = week_start(week)
+    return [serialize(meal) for meal in meals_between(db, start, start + timedelta(days=6))]
+
+
+@app.post(API + "/planned-meals", status_code=201)
+def create_meal(body: s.MealIn, db=Depends(writer)):
+    if body.recipe_id is None:
+        if not body.title.strip():
+            raise ValueError("Enter a meal title or choose a recipe.")
+        snapshot = {"title": body.title.strip(), "ingredients": [], "servings": str(body.servings)}
+    else:
+        snapshot = find(db, Recipe, body.recipe_id).data
+        if snapshot["archived"]:
+            raise HTTPException(409, "That recipe is archived.")
+    row = Meal(date=body.date, recipe_id=body.recipe_id, snapshot=snapshot,
+               servings=str(body.servings), slot=body.slot, status="planned")
+    db.add(row)
+    db.flush()
+    result = serialize(row)
+    db.commit()
+    return result
+
+
+@app.post(API + "/meal-plans/duplicate", status_code=201)
+def duplicate_week(body: s.Range, db=Depends(writer)):
+    source, target = week_start(body.start), week_start(body.end)
+    if source == target:
+        raise ValueError("Choose a different target week.")
+    if meals_between(db, target, target + timedelta(days=6)):
+        raise HTTPException(409, "The target week already has meals.")
+    meals = meals_between(db, source, source + timedelta(days=6))
+    db.add_all(Meal(date=target + (meal.date - source), recipe_id=meal.recipe_id,
+                    snapshot=meal.snapshot, servings=meal.servings, slot=meal.slot,
+                    status="planned") for meal in meals)
+    db.commit()
+    return {"count": len(meals), "week": target}
+
+
+@app.delete(API + "/planned-meals/{identifier}")
+def remove_meal(identifier: int, db=Depends(writer)):
+    row = find(db, Meal, identifier)
+    if db.scalar(select(Cooking.id).where(Cooking.meal_id == row.id).limit(1)):
+        raise HTTPException(409, "This meal has cooking history and must be kept.")
+    db.delete(row)
+    db.commit()
+    return {"removed": identifier}
+
+
+@app.get(API + "/planned-meals/{identifier}/deductions")
+def preview_cooking(identifier: int, servings: Decimal = Query(gt=0, le=999999), db=Depends(session)):
+    meal = find(db, Meal, identifier)
+    rows, unresolved = demand([(meal.snapshot, servings)])
+    return {"items": [{"name": row["name"], "unit": row["unit"], "amount": str(row["required"])}
+                      for row in rows.values()], "unresolved": unresolved}
+
+
+def replay(db, model, body):
+    row = db.scalar(select(model).where(model.key == body.key))
+    if row and row.data["request"] != body.model_dump(mode="json"):
+        raise HTTPException(409, "This submission key was already used with different details.")
+    return row
+
+
+@app.post(API + "/cooking-events", status_code=201)
+def cook(body: s.CookingIn, db=Depends(writer)):
+    existing = replay(db, Cooking, body)
+    if existing:
+        return record(existing)
+    meal = find(db, Meal, body.meal_id)
+    if meal.status != "planned":
+        raise HTTPException(409, "This meal has already been cooked.")
+    row = Cooking(key=body.key, meal_id=meal.id, data={})
+    db.add(row)
+    db.flush()
+    deductions = []
+    for item in body.deductions:
+        unit, to_use = canonical(item.amount, item.unit)
+        lots = db.scalars(select(Lot).where(Lot.ingredient == normalize(item.name), Lot.unit == unit)
+                         .order_by(Lot.expires.is_(None), Lot.expires, Lot.purchased, Lot.id))
+        for lot in lots:
+            used = min(Decimal(lot.remaining), to_use)
+            if used:
+                stock_change(db, lot, -used, "use", f"cooking:{row.id}")
+                deductions.append({"lot_id": lot.id, "amount": str(used)})
+                to_use -= used
+            if not to_use:
+                break
+        if to_use:
+            raise HTTPException(409, f"Insufficient {item.name} stock. Adjust the confirmed amounts.")
+    meal.status = "cooked"
+    row.data = {"request": body.model_dump(mode="json"), "deductions": deductions,
+                "cooked_at": datetime.now(timezone.utc).isoformat(), "reversed": False}
+    result = record(row)
+    db.commit()
+    return result
+
+
+@app.post(API + "/cooking-events/{identifier}/reverse")
+def reverse(identifier: int, db=Depends(writer)):
+    row = find(db, Cooking, identifier)
+    if not row.data["reversed"]:
+        for item in row.data["deductions"]:
+            stock_change(db, find(db, Lot, item["lot_id"]), Decimal(item["amount"]),
+                         "undo_use", f"cooking:{row.id}")
+        find(db, Meal, row.meal_id).status = "planned"
+        row.data = {**row.data, "reversed": True}
+    result = record(row)
+    db.commit()
+    return result
+
+
+@app.get(API + "/cooking-events")
+def cooking_events(meal_id: int, db=Depends(session)):
+    return [record(row) for row in db.scalars(select(Cooking).where(Cooking.meal_id == meal_id)
+                                             .order_by(Cooking.id.desc()))]
+
+
+def confirmed_purchases(db, store=None):
+    for trip in db.scalars(select(Trip).order_by(Trip.date.desc(), Trip.id.desc())):
+        if store is None or trip.data["request"]["store"].casefold() == store.strip().casefold():
+            yield from trip.data["request"]["items"]
+
+
+def prices(db, store):
+    latest = {}
+    for item in confirmed_purchases(db, store):
+        if item["inventory"] and item["package_size"]:
+            unit, size = canonical(item["package_size"], item["unit"])
+            price = Decimal(item["line_cents"]) / Decimal(item["quantity"])
+            latest.setdefault((normalize(item["name"]), unit), (size, price))
+    return latest
+
+
+@app.get(API + "/shopping-list")
+def shopping_list(db=Depends(session)):
+    return [record(row) for row in db.scalars(select(ShoppingItem).order_by(ShoppingItem.id))
+            if Decimal(row.data["remaining"]) > 0]
+
+
+@app.post(API + "/shopping-lists/generate")
+def generate(body: s.Generate, db=Depends(writer)):
+    planned = meals_between(db, body.start, body.end)
+    rows, unresolved = demand([(meal.snapshot, meal.servings) for meal in planned if meal.status == "planned"])
+    totals = stock_totals(db.scalars(select(Lot)))
+    history = prices(db, body.store)
+    items = []
+    for key, row in rows.items():
+        owned = min(row["required"], totals[key])
+        missing = row["required"] - owned
+        if not missing:
+            continue
+        count = estimate = None
+        if key in history:
+            size, price = history[key]
+            count = int((missing / size).to_integral_value(rounding=ROUND_CEILING))
+            estimate = int((count * price).to_integral_value(rounding=ROUND_HALF_UP))
+        items.append({**row, "required": str(row["required"]), "owned": str(owned),
+                      "remaining": str(missing), "packages": count, "estimated_cents": estimate,
+                      "checked": False, "source": "plan"})
+    if body.save:
+        for row in db.scalars(select(ShoppingItem)):
+            if row.data["source"] == "plan" and Decimal(row.data["remaining"]) > 0:
+                row.data = {**row.data, "remaining": "0", "checked": False}
+        db.add_all(ShoppingItem(data=item) for item in items)
+        db.commit()
+    return {"items": items, "unresolved": unresolved,
+            "known_cents": sum(item["estimated_cents"] or 0 for item in items),
+            "unknown_count": sum(item["estimated_cents"] is None for item in items)}
+
+
+@app.post(API + "/shopping-list", status_code=201)
+def add_item(body: s.ListItemIn, db=Depends(writer)):
+    normalize(body.name)
+    unit, amount = canonical(body.amount, body.unit)
+    row = ShoppingItem(data={"name": body.name.strip(), "unit": unit, "remaining": str(amount),
+                             "checked": False, "source": "manual", "estimated_cents": None})
+    db.add(row)
+    db.flush()
+    result = record(row)
+    db.commit()
+    return result
+
+
+@app.patch(API + "/shopping-list-items/{identifier}")
+def check_item(identifier: int, body: s.Checked, db=Depends(writer)):
+    row = find(db, ShoppingItem, identifier)
+    row.data = {**row.data, "checked": body.checked}
+    result = record(row)
+    db.commit()
+    return result
+
+
+@app.post(API + "/shopping-trips", status_code=201)
+def checkout(body: s.TripIn, db=Depends(writer)):
+    existing = replay(db, Trip, body)
+    if existing:
+        return record(existing)
+    subtotal = sum(item.line_cents for item in body.items)
+    if subtotal + body.tax_cents - body.discount_cents != body.total_cents:
+        raise ValueError("Line totals plus tax minus discounts must equal the confirmed total.")
+    row = Trip(key=body.key, date=body.date, total_cents=body.total_cents,
+               data={"request": body.model_dump(mode="json"), "subtotal_cents": subtotal})
+    db.add(row)
+    db.flush()
+    for item in body.items:
+        if (item.inventory or item.list_id) and item.package_size is None:
+            raise ValueError(f"Confirm the package size for {item.name}.")
+        if item.inventory:
+            add_lot(db, item.name, item.quantity * item.package_size, item.unit,
+                    item.location, body.date, trip_id=row.id)
+        if item.list_id:
+            matched = find(db, ShoppingItem, item.list_id)
+            unit, quantity = canonical(item.quantity * item.package_size, item.unit)
+            data = matched.data
+            if unit != data["unit"] or normalize(item.name) != normalize(data["name"]):
+                raise ValueError("Purchase must match the shopping item and unit.")
+            balance = max(Decimal(0), Decimal(data["remaining"]) - quantity)
+            matched.data = {**data, "remaining": str(balance), "checked": False,
+                            "estimated_cents": None, "packages": None}
+    result = record(row)
+    db.commit()
+    return result
+
+
+@app.get(API + "/shopping-trips")
+def trips(start: date = None, end: date = None, limit: int = Query(50, ge=1, le=100),
+          offset: int = Query(0, ge=0), db=Depends(session)):
+    query = select(Trip)
+    if start:
+        query = query.where(Trip.date >= start)
+    if end:
+        query = query.where(Trip.date <= end)
+    return [record(row) for row in db.scalars(query.order_by(Trip.date.desc(), Trip.id.desc())
+                                             .offset(offset).limit(limit))]
+
+
+def budget_key(period, day):
+    start = week_start(day) if period == "week" else day.replace(day=1)
+    return f"{period}:{start}"
+
+
+@app.post(API + "/budgets")
+def set_budget(body: s.BudgetIn, db=Depends(writer)):
+    row = db.merge(Budget(id=budget_key(body.period, body.date), cents=body.cents))
+    result = serialize(row)
+    db.commit()
+    return result
+
+
+@app.get(API + "/analytics/spending")
+def spending(start: date, end: date, db=Depends(session)):
+    if end < start:
+        raise ValueError("End date must follow start date.")
+    rows = list(db.scalars(select(Trip).where(Trip.date.between(start, end)).order_by(Trip.date)))
+    stores, categories, daily = {}, {}, {}
+    total = 0
+    for row in rows:
+        body = row.data["request"]
+        total += row.total_cents
+        stores[body["store"]] = stores.get(body["store"], 0) + row.total_cents
+        day = row.date.isoformat()
+        daily[day] = daily.get(day, 0) + row.total_cents
+        for item in body["items"]:
+            category = item["category"]
+            categories[category] = categories.get(category, 0) + item["line_cents"]
+        adjustment = body["tax_cents"] - body["discount_cents"]
+        if adjustment:
+            label = "Tax and discounts"
+            categories[label] = categories.get(label, 0) + adjustment
+    budget = None
+    if start == week_start(start) and end == start + timedelta(days=6):
+        budget = db.get(Budget, budget_key("week", start))
+    elif start.day == 1 and end == (start.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1):
+        budget = db.get(Budget, budget_key("month", start))
+    return {"total_cents": total, "budget_cents": budget.cents if budget else None,
+            "remaining_cents": budget.cents - total if budget else None, "trip_count": len(rows),
+            "daily": daily, "stores": stores, "categories": categories}
+
+
+@app.get(API + "/dashboard")
+def dashboard(today: date, db=Depends(session)):
+    start = week_start(today)
+    return {"spending": spending(start, start + timedelta(days=6), db),
+            "meals": [serialize(row) for row in meals_between(db, today, today)],
+            "shopping_count": len(shopping_list(db)),
+            "use_soon": [serialize(row) for row in db.scalars(select(Lot)
+                         .where(Lot.expires <= today + timedelta(days=3)).order_by(Lot.expires))
+                         if Decimal(row.remaining) > 0]}
+
+
+@app.post(API + "/recommendations/recipes")
+def suggestions(body: s.Suggestions, db=Depends(session)):
+    planned = [(meal.snapshot, meal.servings) for meal in meals_between(db, body.start, body.end)
+               if meal.status == "planned" and meal.date >= body.today]
+    return rank(recipes(db=db), list(db.scalars(select(Lot))), planned, body.today,
+                body.excluded, body.max_minutes)[:20]
+
+
+@app.get(API + "/analytics/price-history")
+def price_history(name: str, db=Depends(session)):
+    ingredient = normalize(name)
+    histories = {}
+    for trip in db.scalars(select(Trip).order_by(Trip.date.desc(), Trip.id.desc())):
+        data = trip.data["request"]
+        for item in data["items"]:
+            if normalize(item["name"]) != ingredient or not item["package_size"] or not item["inventory"]:
+                continue
+            unit, size = canonical(item["package_size"], item["unit"])
+            key = (data["store"], unit, size)
+            observations = histories.setdefault(key, [])
+            if len(observations) < 30:
+                price = Decimal(item["line_cents"]) / Decimal(item["quantity"])
+                observations.append({"date": trip.date, "cents_per_package": float(price)})
+    return [{"store": store, "unit": unit, "package_size": str(size), "prices": rows,
+             "latest_cents": rows[0]["cents_per_package"],
+             "average_cents": sum(row["cents_per_package"] for row in rows) / len(rows),
+             "minimum_cents": min(row["cents_per_package"] for row in rows)}
+            for (store, unit, size), rows in histories.items()]
