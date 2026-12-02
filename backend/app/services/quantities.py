@@ -33,8 +33,15 @@ def unit_info(unit):
     return dimension, Decimal(factor)
 
 
-def canonical(amount, unit):
-    dimension, factor = unit_info(unit)
+def canonical(amount, unit, *, allow_custom=False):
+    if allow_custom:
+        unit = unit.strip() or "each"
+    try:
+        dimension, factor = unit_info(unit)
+    except ValueError:
+        if not allow_custom:
+            raise
+        dimension, factor = unit, Decimal(1)
     return dimension, (Decimal(amount) * factor).quantize(PRECISION).normalize()
 
 
@@ -58,7 +65,7 @@ def parse_amount(raw):
         return None
 
 
-def demand(meals):
+def demand(meals, *, allow_custom=False):
     rows = {}
     unresolved = []
     for recipe, servings in meals:
@@ -70,7 +77,7 @@ def demand(meals):
             try:
                 if amount is None:
                     raise ValueError("Quantity needs review.")
-                unit, needed = canonical(amount * scale, item["unit"])
+                unit, needed = canonical(amount * scale, item["unit"], allow_custom=allow_custom)
             except ValueError:
                 unresolved.append({"name": item["name"], "recipe": recipe["title"],
                                    "amount": item["amount"], "unit": item["unit"]})

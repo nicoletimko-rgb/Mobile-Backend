@@ -75,7 +75,7 @@ def stock_change(db, lot, amount, kind, source=None):
 def add_lot(db, name, amount, unit, location, purchased, expires=None, trip_id=None):
     if expires and expires < purchased:
         raise ValueError("Expiration precedes the purchase date.")
-    unit, amount = canonical(amount, unit)
+    unit, amount = canonical(amount, unit, allow_custom=True)
     if amount <= 0:
         raise ValueError("Quantity is too small.")
     lot = Lot(name=name.strip(), ingredient=normalize(name), unit=unit, remaining="0",
@@ -327,7 +327,7 @@ def prices(db, store):
     latest = {}
     for item in confirmed_purchases(db, store):
         if item["inventory"] and item["package_size"]:
-            unit, size = canonical(item["package_size"], item["unit"])
+            unit, size = canonical(item["package_size"], item["unit"], allow_custom=True)
             price = Decimal(item["line_cents"]) / Decimal(item["quantity"])
             latest.setdefault((normalize(item["name"]), unit), (size, price))
     return latest
@@ -341,8 +341,8 @@ def shopping_list(db=Depends(session)):
 
 @app.post(API + "/shopping-lists/generate")
 def generate(body: s.Generate, db=Depends(writer)):
-    planned = meals_between(db, body.start, body.end)
-    rows, unresolved = demand([(meal.snapshot, meal.servings) for meal in planned if meal.status == "planned"])
+    planned = [meal for meal in meals_between(db, body.start, body.end) if meal.status == "planned"]
+    rows, unresolved = demand([(meal.snapshot, meal.servings) for meal in planned], allow_custom=True)
     totals = stock_totals(db.scalars(select(Lot)))
     history = prices(db, body.store)
     items = []
@@ -366,6 +366,9 @@ def generate(body: s.Generate, db=Depends(writer)):
         db.add_all(ShoppingItem(data=item) for item in items)
         db.commit()
     return {"items": items, "unresolved": unresolved,
+            "planned_count": len(planned),
+            "meals_without_ingredients": list(dict.fromkeys(meal.snapshot["title"] for meal in planned
+                                                           if not meal.snapshot["ingredients"])),
             "known_cents": sum(item["estimated_cents"] or 0 for item in items),
             "unknown_count": sum(item["estimated_cents"] is None for item in items)}
 
@@ -373,8 +376,9 @@ def generate(body: s.Generate, db=Depends(writer)):
 @app.post(API + "/shopping-list", status_code=201)
 def add_item(body: s.ListItemIn, db=Depends(writer)):
     normalize(body.name)
-    unit, amount = canonical(body.amount, body.unit)
+    unit, amount = canonical(body.amount, body.unit, allow_custom=True)
     row = ShoppingItem(data={"name": body.name.strip(), "unit": unit, "remaining": str(amount),
+                             "location": body.location.strip() or "Pantry",
                              "checked": False, "source": "manual", "estimated_cents": None})
     db.add(row)
     db.flush()
@@ -412,7 +416,7 @@ def checkout(body: s.TripIn, db=Depends(writer)):
                     item.location, body.date, trip_id=row.id)
         if item.list_id:
             matched = find(db, ShoppingItem, item.list_id)
-            unit, quantity = canonical(item.quantity * item.package_size, item.unit)
+            unit, quantity = canonical(item.quantity * item.package_size, item.unit, allow_custom=True)
             data = matched.data
             if unit != data["unit"] or normalize(item.name) != normalize(data["name"]):
                 raise ValueError("Purchase must match the shopping item and unit.")
@@ -449,13 +453,14 @@ def checkout_checked(body: s.CheckedTripIn, db=Depends(writer)):
         amount = Decimal(data["remaining"])
         if not data["checked"] or amount <= 0:
             raise HTTPException(409, "The shopping list changed. Refresh it before finishing your trip.")
-        add_lot(db, data["name"], amount, data["unit"], "Pantry", body.date,
+        location = data.get("location", "Pantry")
+        add_lot(db, data["name"], amount, data["unit"], location, body.date,
                 expires=item.expires, trip_id=trip.id)
         if item.line_cents is not None:
             priced_items.append({
                 "name": data["name"], "unit": data["unit"], "quantity": "1",
                 "package_size": str(amount), "line_cents": item.line_cents,
-                "category": "Other", "inventory": True, "list_id": row.id, "location": "Pantry",
+                "category": "Other", "inventory": True, "list_id": row.id, "location": location,
             })
         row.data = {**data, "remaining": "0", "checked": False, "estimated_cents": None, "packages": None}
     trip.data = {**trip.data, "request": {**request, "items": priced_items}}
@@ -581,7 +586,7 @@ def price_history(name: str, db=Depends(session)):
         for item in data["items"]:
             if normalize(item["name"]) != ingredient or not item["package_size"] or not item["inventory"]:
                 continue
-            unit, size = canonical(item["package_size"], item["unit"])
+            unit, size = canonical(item["package_size"], item["unit"], allow_custom=True)
             key = (data["store"], unit, size)
             observations = histories.setdefault(key, [])
             if len(observations) < 30:

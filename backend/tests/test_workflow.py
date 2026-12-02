@@ -67,27 +67,49 @@ def test_recipe_sources(client):
     assert client.get(path + "/photo").status_code == 404
 
 
+def test_build_groceries_with_custom_units_and_title_only_meals(client):
+    recipe = post(client, "/recipes", {"title": "Buffalo chicken dip", "servings": "2", "ingredients": [
+        {"name": "Cream cheese", "amount": "2", "unit": "block"},
+        {"name": "Hot sauce", "amount": "to taste", "unit": ""},
+    ]})
+    day = "2026-12-02"
+    post(client, "/planned-meals", {"date": day, "slot": "Snack", "servings": "2", "recipe_id": recipe["id"]})
+    post(client, "/planned-meals", {"date": day, "slot": "Dinner", "servings": "2", "title": "Takeout"})
+    post(client, "/inventory", {"name": "Cream cheese", "amount": "1", "unit": "block", "purchased": day})
+    result = post(client, "/shopping-lists/generate", {"start": "2026-11-29", "end": "2026-12-05", "save": True}, 200)
+    assert result["planned_count"] == 2
+    assert result["meals_without_ingredients"] == ["Takeout"]
+    assert result["items"][0]["unit"] == "block"
+    assert result["items"][0]["remaining"] == "1"
+    assert result["unresolved"][0]["name"] == "Hot sauce"
+
+
 def test_checked_shopping_trip_moves_items_to_inventory(client):
     milk, eggs, apples = [
-        post(client, "/shopping-list", {"name": name, "amount": "2", "unit": unit})
-        for name, unit in [("Milk", "cup"), ("Eggs", "each"), ("Apples", "each")]
+        post(client, "/shopping-list", {"name": name, "amount": "2", "unit": unit, "location": location})
+        for name, unit, location in [("Milk", "cup", "Fridge"), ("Eggs", "carton", ""), ("Apples", "", "Counter")]
     ]
     for item in (milk, eggs):
         response = client.patch(f"/api/v1/shopping-list-items/{item['id']}", json={"checked": True})
         assert response.status_code == 200
     draft = {"key": "checked", "date": "2026-12-01",
-             "items": [{"id": milk["id"], "expires": "2026-12-05", "line_cents": 325}, {"id": eggs["id"]}]}
+             "items": [{"id": milk["id"], "expires": "2026-12-05"}, {"id": eggs["id"], "line_cents": 325}]}
     post(client, "/shopping-trips/checked", {**draft, "items": draft["items"] + [{"id": apples["id"]}]}, 409)
     assert get(client, "/inventory") == []
     trip = post(client, "/shopping-trips/checked", draft)
     assert post(client, "/shopping-trips/checked", draft) == trip
     assert trip["request"]["total_cents"] == 325
-    assert [item["name"] for item in trip["request"]["items"]] == ["Milk"]
+    assert [item["name"] for item in trip["request"]["items"]] == ["Eggs"]
     assert get(client, "/shopping-list") == [apples]
+    assert apples["unit"] == "each"
     lots = {lot["name"]: lot for lot in get(client, "/inventory")}
     assert lots["Milk"]["expires"] == "2026-12-05"
+    assert lots["Milk"]["location"] == "Fridge"
     assert lots["Milk"]["remaining"] == milk["remaining"]
     assert lots["Eggs"]["expires"] is None
+    assert lots["Eggs"]["location"] == "Pantry"
+    assert lots["Eggs"]["unit"] == "carton"
+    assert get(client, "/analytics/price-history?name=Eggs")[0]["unit"] == "carton"
 
 
 def test_receipt_trip_counts_toward_spending(client):
