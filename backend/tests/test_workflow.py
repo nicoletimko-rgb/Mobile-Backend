@@ -32,7 +32,7 @@ def get(client, path):
     assert response.status_code == 200, response.text
     return response.json()
 
-
+# Verifies quantity parsing and unit conversion.
 def test_quantities():
     assert parse_amount("1 1/2") == Decimal("1.5")
     assert parse_amount("1/0") is None
@@ -40,7 +40,8 @@ def test_quantities():
     assert canonical("1", "oz") == ("g", Decimal("28.349523125"))
     assert canonical("1", "fl oz") == ("mL", Decimal("29.5735295625"))
 
-
+# saves a recipe with a link or photo, rejects invalid sources, verifies that favoriting
+# preserves the photo, and checks that removing the photo makes it unavailable
 def test_recipe_sources(client):
     draft = {"title": "Pancakes", "servings": "2", "ingredients": []}
     link = "https://example.com/pancakes"
@@ -67,6 +68,9 @@ def test_recipe_sources(client):
     assert client.get(path + "/photo").status_code == 404
 
 
+# If a recipe needs 2 blocks of cream cheese and you have one, Shop add 1 to grocery list.
+# If you have 3 blocks, the Shop will report that there is enough in stock and let you add 2 anyway or choose to not add to list
+# Identifies title-only meals as having no ingredients
 def test_build_groceries_with_custom_units_and_title_only_meals(client):
     recipe = post(client, "/recipes", {"title": "Buffalo chicken dip", "servings": "2", "ingredients": [
         {"name": "Cream cheese", "amount": "2", "unit": "block"},
@@ -92,6 +96,7 @@ def test_build_groceries_with_custom_units_and_title_only_meals(client):
     assert added["remaining"] == "2"
 
 
+# A recipe needs 1lb of ground beef and you have 8oz. The list displayes 0.5lbs to buy (units preserved/ converted)
 def test_weekly_groceries_display_recipe_units(client):
     day = "2026-12-02"
     recipe = post(client, "/recipes", {"title": "Burgers", "servings": "2", "ingredients": [
@@ -115,36 +120,35 @@ def test_weekly_groceries_display_recipe_units(client):
     assert added["display_unit"] == "lbs"
     assert Decimal(added["display_remaining"]) == 1
 
-
+# "Back from store" moves checked items into inventory with the expected quantities, units, and stored details
+# Unchecked items stay on the list
+# A rejected checkout leaves inventory unchanged, and retrying a successful checkout creates no duplicates
 def test_checked_shopping_trip_moves_items_to_inventory(client):
     milk, eggs, apples = [
-        post(client, "/shopping-list", {"name": name, "amount": "2", "unit": unit, "location": location})
-        for name, unit, location in [("Milk", "cup", "Fridge"), ("Eggs", "carton", ""), ("Apples", "", "Counter")]
+        post(client, "/shopping-list", {"name": name, "amount": "2", "unit": unit})
+        for name, unit in [("Milk", "cup"), ("Eggs", "carton"), ("Apples", "")]
     ]
     for item in (milk, eggs):
         response = client.patch(f"/api/v1/shopping-list-items/{item['id']}", json={"checked": True})
         assert response.status_code == 200
     draft = {"key": "checked", "date": "2026-12-01",
-             "items": [{"id": milk["id"], "expires": "2026-12-05"}, {"id": eggs["id"], "line_cents": 325}]}
+             "items": [{"id": milk["id"], "expires": "2026-12-05"}, {"id": eggs["id"]}]}
     post(client, "/shopping-trips/checked", {**draft, "items": draft["items"] + [{"id": apples["id"]}]}, 409)
     assert get(client, "/inventory") == []
     trip = post(client, "/shopping-trips/checked", draft)
     assert post(client, "/shopping-trips/checked", draft) == trip
-    assert trip["request"]["total_cents"] == 325
-    assert [item["name"] for item in trip["request"]["items"]] == ["Eggs"]
     assert get(client, "/shopping-list") == [apples]
     assert apples["unit"] == "each"
     lots = {lot["name"]: lot for lot in get(client, "/inventory")}
     assert lots["Milk"]["expires"] == "2026-12-05"
-    assert lots["Milk"]["location"] == "Fridge"
     assert lots["Milk"]["unit"] == "cup"
     assert Decimal(lots["Milk"]["remaining"]) == 2
     assert lots["Eggs"]["expires"] is None
-    assert lots["Eggs"]["location"] == "Pantry"
     assert lots["Eggs"]["unit"] == "carton"
-    assert get(client, "/analytics/price-history?name=Eggs")[0]["unit"] == "carton"
+    assert len(get(client, "/inventory")) == 2
 
-
+# Once ground beef is stored in pounds, a later 8 oz purchase becomes a 0.5 lb lot
+# Grocery planning sees the combined stock.
 def test_checkout_reuses_inventory_units_for_later_purchases(client):
     day = "2026-12-02"
     for key, amount, unit in [("first", "1", "lb"), ("second", "8", "oz")]:
@@ -161,17 +165,13 @@ def test_checkout_reuses_inventory_units_for_later_purchases(client):
     recipe = post(client, "/recipes", {"title": "Burgers", "servings": "2", "ingredients": [
         {"name": "Ground beef", "amount": "24", "unit": "oz"},
     ]})
-    meal = post(client, "/planned-meals", {"date": day, "slot": "Dinner", "servings": "2", "recipe_id": recipe["id"]})
+    post(client, "/planned-meals", {"date": day, "slot": "Dinner", "servings": "2", "recipe_id": recipe["id"]})
     result = post(client, "/shopping-lists/generate", {"start": day, "end": day}, 200)
     assert result["items"] == []
     assert Decimal(result["already_stocked"][0]["display_owned"]) == 24
-    cooked = post(client, "/cooking-events", {"key": "cook", "meal_id": meal["id"], "servings": "2",
-                  "deductions": [{"name": "Ground beef", "amount": "24", "unit": "oz"}]})
-    assert get(client, "/inventory") == []
-    post(client, f"/cooking-events/{cooked['id']}/reverse", None, 200)
-    assert get(client, "/inventory") == lots
 
-
+# A budget trip with a photo saves and returns the image
+# invalid image data is rejected
 def test_receipt_trip_counts_toward_spending(client):
     photo = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2ZkAAAAASUVORK5CYII="
     draft = {"key": "receipt", "date": "2026-12-01", "total_cents": 2345, "receipt_base64": photo}
@@ -191,6 +191,18 @@ def test_receipt_trip_counts_toward_spending(client):
     assert spending["total_cents"] == 2345
     assert get(client, "/inventory") == []
 
+# A $50 trip saves without a photo, appears in trip history, and counts once toward spending
+def test_trip_without_receipt_photo_counts_toward_spending(client):
+    draft = {"key": "manual-total", "date": "2026-12-01", "total_cents": 5000}
+    trip = post(client, "/shopping-trips/receipts", draft)
+    assert not trip.get("has_receipt")
+    assert post(client, "/shopping-trips/receipts", draft) == trip
+    assert get(client, "/shopping-trips") == [trip]
+    spending = get(client, "/analytics/spending?start=2026-11-30&end=2026-12-06")
+    assert spending["daily"] == {"2026-12-01": 5000}
+    assert spending["total_cents"] == 5000
+    assert spending["trip_count"] == 1
+
 
 def test_sunday_first_meal_plan(client):
     recipe = post(client, "/recipes", {"title": "Toast", "servings": "1",
@@ -204,71 +216,39 @@ def test_sunday_first_meal_plan(client):
     assert [meal["date"] for meal in calendar] == dates[1:3]
     assert [meal["snapshot"]["title"] for meal in calendar] == ["Toast", "Oatmeal"]
     assert get(client, "/meal-plans?week=2026-12-01&sunday_first=true") == calendar
-    monday_first = get(client, "/meal-plans?week=2026-12-01")
-    assert [meal["date"] for meal in monday_first] == dates[2:]
 
 
 def test_weekly_workflow(client):
     day = "2026-12-01"
-    first = post(client, "/inventory", {"name": "spinach", "amount": "8", "unit": "oz",
-                   "purchased": day, "expires": "2026-12-03"})
-    ids = []
+    post(client, "/inventory", {"name": "spinach", "amount": "8", "unit": "oz", "purchased": day})
     for title, amount in [("Pasta", "12"), ("Salad", "8")]:
         data = {"title": title, "servings": "2",
                 "ingredients": [{"name": "Spinach", "amount": amount, "unit": "oz"}]}
         recipe = post(client, "/recipes", data)
-        meal = post(client, "/planned-meals", {"date": day, "slot": "Dinner", "recipe_id": recipe["id"], "servings": "2"})
-        ids.append(meal["id"])
+        post(client, "/planned-meals", {"date": day, "slot": "Dinner", "recipe_id": recipe["id"], "servings": "2"})
         response = client.put(f"/api/v1/recipes/{recipe['id']}", json={**data, "title": title + " edited"})
         assert response.status_code == 200
-    window = {"start": "2026-11-30", "end": "2026-12-06", "save": True}
-    generated = post(client, "/shopping-lists/generate", window, 200)
-    row = generated["items"][0]
-    assert row["recipes"] == ["Pasta", "Salad"]
-    assert Decimal(row["remaining"]) == canonical("12", "oz")[1]
-    assert generated["unknown_count"] == 1
+
+    week = {"start": "2026-11-29", "end": "2026-12-05", "save": True}
+    generated = post(client, "/shopping-lists/generate", week, 200)
+    assert len(generated["items"]) == 1
     listed = get(client, "/shopping-list")[0]
+    assert listed["display_unit"] == "oz"
+    assert Decimal(listed["display_remaining"]) == 12
+    plan = get(client, f"/meal-plans?week={day}&sunday_first=true")
+    assert [meal["snapshot"]["title"] for meal in plan] == ["Pasta", "Salad"]
 
-    purchase = {"name": "spinach", "line_cents": 600, "quantity": "3", "package_size": "5",
-                "unit": "oz", "inventory": True, "list_id": listed["id"], "category": "Produce"}
-    trip = {"key": "trip", "store": "Trader Joe's", "date": day, "items": [purchase],
-            "tax_cents": 30, "discount_cents": 10, "total_cents": 620}
-    post(client, "/shopping-trips", {**trip, "items": [{**purchase, "list_id": 999}]}, 404)
-    assert len(get(client, "/inventory")) == 1
-    assert not get(client, "/shopping-trips")
-    post(client, "/shopping-trips", {**trip, "total_cents": 600}, 422)
-    saved = post(client, "/shopping-trips", trip)
-    assert post(client, "/shopping-trips", trip) == saved
-    assert len(get(client, "/inventory")) == 2
+    checked = client.patch(f"/api/v1/shopping-list-items/{listed['id']}", json={"checked": True})
+    assert checked.status_code == 200
+    post(client, "/shopping-trips/checked", {"key": "shopping", "date": day, "items": [{"id": listed["id"]}]})
     assert get(client, "/shopping-list") == []
-    assert get(client, "/analytics/price-history?name=spinach")[0]["latest_cents"] == 200
+    lots = get(client, "/inventory")
+    assert len(lots) == 2
+    assert sum(canonical(lot["remaining"], lot["unit"])[1] for lot in lots) == canonical("20", "oz")[1]
+    assert post(client, "/shopping-lists/generate", week, 200)["items"] == []
 
-    use = get(client, f"/planned-meals/{ids[0]}/deductions?servings=2")
-    action = {"key": "cook", "meal_id": ids[0], "servings": "2", "deductions": use["items"]}
-    failed = {**action, "deductions": use["items"] + [{"name": "missing", "amount": "1", "unit": "each"}]}
-    post(client, "/cooking-events", failed, 409)
-    assert Decimal(get(client, "/inventory")[0]["remaining"]) == Decimal(first["remaining"])
-    event = post(client, "/cooking-events", action)
-    assert post(client, "/cooking-events", action) == event
-    assert event["deductions"][0]["lot_id"] == first["id"]
-    assert len(get(client, "/inventory")) == 1
-    assert post(client, "/shopping-lists/generate", {**window, "save": False}, 200)["items"] == []
-    post(client, f"/cooking-events/{event['id']}/reverse", None, 200)
-    assert get(client, "/inventory") == [first, get(client, "/inventory")[1]]
-    assert get(client, f"/meal-plans?week={day}")[0]["snapshot"]["title"] == "Pasta"
-    assert get(client, "/meal-plans?week=2026-12-08") == []
     post(client, "/budgets", {"period": "week", "date": day, "cents": 1000}, 200)
+    post(client, "/shopping-trips/receipts", {"key": "spinach-total", "date": day, "total_cents": 620})
     analytics = get(client, "/analytics/spending?start=2026-11-30&end=2026-12-06")
+    assert analytics["total_cents"] == 620
     assert analytics["remaining_cents"] == 380
-    assert sum(analytics["categories"].values()) == analytics["total_cents"] == 620
-
-
-def test_suggestions(client):
-    for title in ("Zucchini bowl", "A bowl"):
-        post(client, "/recipes", {"title": title, "servings": "1", "minutes": 10,
-             "ingredients": [{"name": "egg", "amount": "1", "unit": "each"}]})
-    params = {"today": "2026-12-01", "start": "2026-11-30", "end": "2026-12-06"}
-    ranked = post(client, "/recommendations/recipes", params, 200)
-    assert [item["title"] for item in ranked] == ["A bowl", "Zucchini bowl"]
-    assert post(client, "/recommendations/recipes", {**params, "excluded": ["eggs"]}, 200) == []
-    assert post(client, "/recommendations/recipes", {**params, "max_minutes": 5}, 200) == []

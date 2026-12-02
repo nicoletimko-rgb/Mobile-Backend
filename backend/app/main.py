@@ -12,7 +12,6 @@ from sqlalchemy.orm import Session
 from . import schemas as s
 from .db import Budget, Cooking, Lot, Meal, Recipe, ShoppingItem, StockEvent, Trip, engine
 from .services.quantities import canonical, demand, normalize, stock_totals, unit_info
-from .services.recommendations import rank
 
 app = FastAPI(title="From Scratch", version="0.1.0", openapi_url="/api/v1/openapi.json")
 API = "/api/v1"
@@ -602,14 +601,6 @@ def dashboard(today: date, db=Depends(session)):
             "use_soon": [serialize(row) for row in db.scalars(select(Lot)
                          .where(Lot.expires <= today + timedelta(days=3)).order_by(Lot.expires))
                          if Decimal(row.remaining) > 0]}
-
-
-@app.post(API + "/recommendations/recipes")
-def suggestions(body: s.Suggestions, db=Depends(session)):
-    planned = [(meal.snapshot, meal.servings) for meal in meals_between(db, body.start, body.end)
-               if meal.status == "planned" and meal.date >= body.today]
-    return rank(recipes(db=db), list(db.scalars(select(Lot))), planned, body.today,
-                body.excluded, body.max_minutes)[:20]
 
 
 @app.get(API + "/analytics/price-history")

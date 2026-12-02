@@ -147,11 +147,13 @@ class ReceiptTripIn(BaseModel):
     key: str = Field(min_length=1, max_length=100)
     date: date
     total_cents: int = Field(ge=0)
-    receipt_base64: str = Field(max_length=6_990_508)
+    receipt_base64: Optional[str] = Field(default=None, max_length=6_990_508)
 
     @field_validator("receipt_base64")
     @classmethod
     def validate_receipt(cls, value):
+        if value is None:
+            return None
         try:
             photo = b64decode(value, validate=True)
             recipe_photo_type(photo)
@@ -166,9 +168,3 @@ class BudgetIn(BaseModel):
     period: Literal["week", "month"]
     date: date
     cents: int = Field(gt=0)
-
-
-class Suggestions(Range):
-    today: date
-    excluded: List[str] = Field(default_factory=list, max_length=100)
-    max_minutes: Optional[int] = Field(default=None, gt=0)
