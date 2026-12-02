@@ -1,6 +1,6 @@
-# From Scratch
+# A Pinch of Planning
 
-From Scratch is a mobile app for planning meals, shopping for groceries, tracking what I have on hand, and seeing how much I spend. This repository (Mobile-Backend repository) contains the FastAPI backend. The React Native app lives in the (Mobile-Frontend repository)(https://github.com/nicoletimko-rgb/Mobile-Frontend).
+A Pinch of Planning is a mobile app for planning meals, shopping for groceries, tracking what I have on hand, and seeing how much I spend. This repository (Mobile-Backend repository) contains the FastAPI backend. The React Native app lives in the (Mobile-Frontend repository)(https://github.com/nicoletimko-rgb/Mobile-Frontend).
 
 ## How to use it
 
