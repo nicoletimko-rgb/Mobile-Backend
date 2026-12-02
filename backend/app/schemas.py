@@ -99,7 +99,7 @@ class CookingIn(BaseModel):
 
 class ListItemIn(BaseModel):
     name: Name = Field(min_length=1, max_length=150)
-    amount: Decimal = Field(gt=0, max_digits=15, decimal_places=6)
+    amount: Decimal = Field(gt=0, max_digits=21, decimal_places=12)
     unit: str
     location: str = Field(default="Pantry", max_length=80)
 

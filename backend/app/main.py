@@ -346,10 +346,14 @@ def generate(body: s.Generate, db=Depends(writer)):
     totals = stock_totals(db.scalars(select(Lot)))
     history = prices(db, body.store)
     items = []
+    already_stocked = []
     for key, row in rows.items():
         owned = min(row["required"], totals[key])
         missing = row["required"] - owned
         if not missing:
+            if row["required"] > 0:
+                already_stocked.append({"name": row["name"], "unit": row["unit"],
+                                        "required": str(row["required"]), "owned": str(totals[key])})
             continue
         count = estimate = None
         if key in history:
@@ -366,6 +370,7 @@ def generate(body: s.Generate, db=Depends(writer)):
         db.add_all(ShoppingItem(data=item) for item in items)
         db.commit()
     return {"items": items, "unresolved": unresolved,
+            "already_stocked": already_stocked,
             "planned_count": len(planned),
             "meals_without_ingredients": list(dict.fromkeys(meal.snapshot["title"] for meal in planned
                                                            if not meal.snapshot["ingredients"])),

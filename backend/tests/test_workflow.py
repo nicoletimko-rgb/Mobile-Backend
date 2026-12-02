@@ -82,6 +82,14 @@ def test_build_groceries_with_custom_units_and_title_only_meals(client):
     assert result["items"][0]["unit"] == "block"
     assert result["items"][0]["remaining"] == "1"
     assert result["unresolved"][0]["name"] == "Hot sauce"
+    post(client, "/inventory", {"name": "Cream cheese", "amount": "2", "unit": "block", "purchased": day})
+    result = post(client, "/shopping-lists/generate", {"start": "2026-11-29", "end": "2026-12-05", "save": True}, 200)
+    assert result["items"] == []
+    stocked = result["already_stocked"][0]
+    assert stocked == {"name": "Cream cheese", "unit": "block", "required": "2", "owned": "3"}
+    assert get(client, "/shopping-list") == []
+    added = post(client, "/shopping-list", {"name": stocked["name"], "unit": stocked["unit"], "amount": stocked["required"]})
+    assert added["remaining"] == "2"
 
 
 def test_checked_shopping_trip_moves_items_to_inventory(client):
