@@ -1,0 +1,48 @@
+I used ChatGPT and Codex
+
+Brainstorm (ChatGPT):
+1. I wanna make a grocery app. I want a log grocery budget and spending visualizations on a separate page. I want ingredients I already own and overlapping ingredients. I want to be able to mark what I bought from the grocery store and then update throughout the week how much is left before my next grocery trip. a recipe page to add my own recipes (maybe upload a photo or website and it will write it out for me?). and plan my meal week so i can look back on past weeks. could i do database to add my own recipes and then visualizations for budget. based on this, give me a design for the app i am imagining, add other aspects that make it meet project descrioption if needed
+2. I want to upload a picture of my receipt too to fill in prices
+3. write me a SPEC.md for this entire app. be detailed and break into categories
+
+
+Setting up Expo Go and Frontend/ Backend (ChatGPT):
+1. I have two files in my desktop folder "frontend" and "backend". how do i get them as separate repo in github, how do i get it working on expo go on my phone, what is the order of these steps
+2. I got this error when I did git remote add origin for Mobile-Frontend: fatal: not a git repository (or any of the parent directories): .git
+3. ok i have both frontend and backend in own repo in github, what is next step
+4. I am getting "project is incompatible with this version of expo go." The project opened is SDK 56, expo go is for SDK58. It wont let me npm install, just shows errors. Is there an easy way around this.
+5. is the problem because my frontend repo has a mobile folder will all the stuff in it?
+6. perfect thank you! now i have this problem with my backend
+7. You told me to fix this backend problem using IP address, but before we proceed, i need my professor to be able to access this app too. so if im using my ip address how is this possible? last time i did a frontend and backend i used render
+8. Ok, I set up and deployed in Render, now what?
+9. do i need to add .env.example to gitiginore?
+10. I am still getting "The serve could not complete this request"
+11. *inputted render error* (GET /dashboard not found)
+12. *submitted a screenshot of my FastAPI Swagger documentation showing the actual endpoint paths*
+13. now i am getting "JSON Parse error: Unexpected character: I"
+
+
+App Development (Codex for changes, ChatGPT for questions):
+1. I gave you my backend and frontend. confirm you have them in this project
+2. here is my SPEC.md, build base version of my app
+3. ok,  For cookbook, add ability to add in a link to a recipe or photo of a recipe (if possible have it take in the link or photo and make a recipe summary for me... if not, just have the link or photo viewable"
+4. other things to fix in cookbook: 1) when I click "view recipe" have a "show  photo" button if it has a photo. 2) for adding ingredients when manually entering a recipe, do name, amount, and let unit be anything (reccomend cup, tsp, etc but ALLOW anything).
+5. perfect! do NOT touch the cookbook tab again. Now lets change the Plan tab. I want this entire tab changed. All I want is a weekly calendar (maybe just box stacked vertically) with just a meal listed for breakfast, lunch, dinner, and snack. Keep the previous week, next week at top. to add a meal, each box (Sunday, monday, tuesday,... (stacked vertically starting with Sunday)) will have smaller boxes in. If no meals logged for that day yet, the box will have "add meal" in it. click this to add a meal. When add a meal, select if breakfast, lunch, dinner, or snack (as is) and if it is from one of the optional reciptes or can title your meal yourself. this meal will be a smaller box above "add meal" box within the day chose. Does this make sense, ask any questions as you implement
+6. love it! do not touch this tab again until I tell you to. next changes: remove home tab. instead put budget tab on main page. I want at the top of the budget tab "weekly budget goal" with place to input number. Then I want a spending by week bar chart for the month. Then spending by month bar chart. keep the week, month, year, and custom header. have a spot to upload photos of past recipes and enter the total from that trip. Put recipes  and total under "recent trips". Label the trip with the total and data and when you click on it a image of recipe will be shown. Implement only these on the budget tab
+7. where in frontend code is "month", "year", etc headers on budget page
+8. IN THE BUDGET TAB ONLY instead of week, month, year, custom headers can you just let us change the year we are looking at (like previous year, next yera)
+9. finally, i would like to combine the "shop" tab with the kitchen tab. I would like to have a weekly grocerie list (from shop) but I would like in a bullet like format where you can fill in the bullet when buy. next to the bullet have item and quantity labeled. once checked, you have the ability to put in expiration date (optional) and price (optional). you can also add more things to add to the list. after things are filled/ bought, you can click a "back from store button" that will automatically add all the items to the inventory lot.  CHANGE ONLY the kitchen tab and cahnge name to SHOP
+10. alllow unit to be anything (just like did before)
+11. take away "add ingredient" button and form. take out price from grocery list.
+12. what does "build from this week's plan" supposed to do in the shop tab
+13. when I click "build from this week's plan" thought, I get "no items on the list" even tho I have buff chicken dip planned for tomorrow
+14. remove the "more" tab
+15. can you make my app look like this theme *inserted picture of theme*
+16. the only options to "add it to you list anyway? is to add. add a no button too. ALSO, I would like to not change the units when do "build from this week's plan". if this weeks plan asks for 1lb ground beef, then dont change to g keep as lbs in grocery list
+17. if you are saving a new item in inventory, save it with same units as it is on grocery list. then if you buy more of that item convert any different units to same as what it is listed as in inventory
+18. where is the budget graphs located?
+19. I want to create my own adjustment by adding a spend/ goal budget bar to see how much of goal budget was spend. Can you teach me the parts of the other budget graphs so I can adjust to do what I am looking to do. Do not tell me how to build new graph, explain the code of the others so I can understand enough to create my own.
+20. when I added a $50 receipt, it did not change the bar  for used?
+21. I want to test the core logic of buidling a grocery list from meals and inventory, displaying units, move checked grociers into inventory, put meals in the correct week, and calculate spending and budget progress. Help me write tests to verify these actions.
+22. allow a receipt total to be added with no photo (receipt photo optional)
+23. if i press back from store in shop, give me the ability to OPTIONALLY add prices for each item and/ or the total. when it shows in budget, give me the option to edit past trip totals and add a receipt photo if there is not one
