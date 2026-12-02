@@ -424,6 +424,39 @@ def checkout(body: s.TripIn, db=Depends(writer)):
     return result
 
 
+def trip_record(row):
+    return {"id": row.id, **{key: value for key, value in row.data.items() if key != "receipt_base64"},
+            **({"has_receipt": True} if row.data.get("receipt_base64") else {})}
+
+
+@app.post(API + "/shopping-trips/receipts", status_code=201)
+def create_receipt_trip(body: s.ReceiptTripIn, db=Depends(writer)):
+    request = {"date": body.date.isoformat(), "total_cents": body.total_cents,
+               "store": "Receipt", "items": [], "tax_cents": 0, "discount_cents": 0}
+    row = db.scalar(select(Trip).where(Trip.key == body.key))
+    if row:
+        if row.data["request"] != request or row.data.get("receipt_base64") != body.receipt_base64:
+            raise HTTPException(409, "This submission key was already used with different details.")
+        return trip_record(row)
+    row = Trip(key=body.key, date=body.date, total_cents=body.total_cents,
+               data={"request": request, "subtotal_cents": body.total_cents,
+                     "receipt_base64": body.receipt_base64})
+    db.add(row)
+    db.flush()
+    result = trip_record(row)
+    db.commit()
+    return result
+
+
+@app.get(API + "/shopping-trips/{identifier}/receipt")
+def trip_receipt(identifier: int, db=Depends(session)):
+    receipt = find(db, Trip, identifier).data.get("receipt_base64")
+    if not receipt:
+        raise HTTPException(404, "Receipt photo not found.")
+    photo = b64decode(receipt)
+    return Response(photo, media_type=s.recipe_photo_type(photo))
+
+
 @app.get(API + "/shopping-trips")
 def trips(start: date = None, end: date = None, limit: int = Query(50, ge=1, le=100),
           offset: int = Query(0, ge=0), db=Depends(session)):
@@ -432,7 +465,7 @@ def trips(start: date = None, end: date = None, limit: int = Query(50, ge=1, le=
         query = query.where(Trip.date >= start)
     if end:
         query = query.where(Trip.date <= end)
-    return [record(row) for row in db.scalars(query.order_by(Trip.date.desc(), Trip.id.desc())
+    return [trip_record(row) for row in db.scalars(query.order_by(Trip.date.desc(), Trip.id.desc())
                                              .offset(offset).limit(limit))]
 
 

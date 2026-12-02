@@ -67,6 +67,26 @@ def test_recipe_sources(client):
     assert client.get(path + "/photo").status_code == 404
 
 
+def test_receipt_trip_counts_toward_spending(client):
+    photo = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2ZkAAAAASUVORK5CYII="
+    draft = {"key": "receipt", "date": "2026-12-01", "total_cents": 2345, "receipt_base64": photo}
+    trip = post(client, "/shopping-trips/receipts", draft)
+    assert post(client, "/shopping-trips/receipts", draft) == trip
+    post(client, "/shopping-trips/receipts", {**draft, "total_cents": 2100}, 409)
+    post(client, "/shopping-trips/receipts", {**draft, "receipt_base64": "bad photo"}, 422)
+    assert trip["has_receipt"]
+    assert "receipt_base64" not in trip
+    assert get(client, "/shopping-trips?start=2026-12-01&end=2026-12-01") == [trip]
+    image = client.get(f"/api/v1/shopping-trips/{trip['id']}/receipt")
+    assert image.status_code == 200
+    assert image.headers["content-type"] == "image/png"
+    assert image.content == b64decode(photo)
+    spending = get(client, "/analytics/spending?start=2026-11-30&end=2026-12-06")
+    assert spending["daily"] == {"2026-12-01": 2345}
+    assert spending["total_cents"] == 2345
+    assert get(client, "/inventory") == []
+
+
 def test_sunday_first_meal_plan(client):
     recipe = post(client, "/recipes", {"title": "Toast", "servings": "1",
                   "ingredients": [{"name": "Bread", "amount": "1", "unit": "each"}]})

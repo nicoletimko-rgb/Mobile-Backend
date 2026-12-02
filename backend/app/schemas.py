@@ -129,6 +129,25 @@ class TripIn(BaseModel):
     total_cents: int = Field(ge=0)
 
 
+class ReceiptTripIn(BaseModel):
+    key: str = Field(min_length=1, max_length=100)
+    date: date
+    total_cents: int = Field(ge=0)
+    receipt_base64: str = Field(max_length=6_990_508)
+
+    @field_validator("receipt_base64")
+    @classmethod
+    def validate_receipt(cls, value):
+        try:
+            photo = b64decode(value, validate=True)
+            recipe_photo_type(photo)
+        except ValueError:
+            raise ValueError("Choose a valid JPEG or PNG receipt photo.") from None
+        if len(photo) > 5 * 1024 * 1024:
+            raise ValueError("Choose a receipt photo under 5 MB.")
+        return value
+
+
 class BudgetIn(BaseModel):
     period: Literal["week", "month"]
     date: date
