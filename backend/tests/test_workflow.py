@@ -92,6 +92,30 @@ def test_build_groceries_with_custom_units_and_title_only_meals(client):
     assert added["remaining"] == "2"
 
 
+def test_weekly_groceries_display_recipe_units(client):
+    day = "2026-12-02"
+    recipe = post(client, "/recipes", {"title": "Burgers", "servings": "2", "ingredients": [
+        {"name": "Ground beef", "amount": "1", "unit": "lbs"},
+    ]})
+    post(client, "/planned-meals", {"date": day, "slot": "Dinner", "servings": "2", "recipe_id": recipe["id"]})
+    week = {"start": "2026-11-29", "end": "2026-12-05", "save": True}
+    post(client, "/inventory", {"name": "Ground beef", "amount": "8", "unit": "oz", "purchased": day})
+    row = post(client, "/shopping-lists/generate", week, 200)["items"][0]
+    assert row["unit"] == "g"
+    assert row["display_unit"] == "lbs"
+    assert Decimal(row["display_remaining"]) == Decimal("0.5")
+    assert get(client, "/shopping-list")[0]["display_remaining"] == row["display_remaining"]
+
+    post(client, "/inventory", {"name": "Ground beef", "amount": "1", "unit": "lb", "purchased": day})
+    covered = post(client, "/shopping-lists/generate", week, 200)["already_stocked"][0]
+    assert Decimal(covered["display_required"]) == 1
+    assert Decimal(covered["display_owned"]) == Decimal("1.5")
+    added = post(client, "/shopping-list", {"name": covered["name"], "unit": covered["unit"],
+                 "amount": covered["required"], "display_unit": covered["display_unit"]})
+    assert added["display_unit"] == "lbs"
+    assert Decimal(added["display_remaining"]) == 1
+
+
 def test_checked_shopping_trip_moves_items_to_inventory(client):
     milk, eggs, apples = [
         post(client, "/shopping-list", {"name": name, "amount": "2", "unit": unit, "location": location})

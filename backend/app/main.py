@@ -335,8 +335,17 @@ def prices(db, store):
 
 @app.get(API + "/shopping-list")
 def shopping_list(db=Depends(session)):
-    return [record(row) for row in db.scalars(select(ShoppingItem).order_by(ShoppingItem.id))
+    return [shopping_item_display(record(row)) for row in db.scalars(select(ShoppingItem).order_by(ShoppingItem.id))
             if Decimal(row.data["remaining"]) > 0]
+
+
+def shopping_item_display(data):
+    unit = data.get("display_unit")
+    if not unit or unit == data["unit"]:
+        return data
+    _, factor = canonical(1, unit, allow_custom=True)
+    return {**data, **{f"display_{field}": str(Decimal(data[field]) / factor)
+                      for field in ("remaining", "required", "owned") if field in data}}
 
 
 @app.post(API + "/shopping-lists/generate")
@@ -348,19 +357,23 @@ def generate(body: s.Generate, db=Depends(writer)):
     items = []
     already_stocked = []
     for key, row in rows.items():
+        recipe_unit = row.pop("recipe_unit")
+        display = {"display_unit": recipe_unit} if recipe_unit != row["unit"] else {}
         owned = min(row["required"], totals[key])
         missing = row["required"] - owned
         if not missing:
             if row["required"] > 0:
-                already_stocked.append({"name": row["name"], "unit": row["unit"],
-                                        "required": str(row["required"]), "owned": str(totals[key])})
+                already_stocked.append(shopping_item_display({
+                    "name": row["name"], "unit": row["unit"], "required": str(row["required"]),
+                    "owned": str(totals[key]), **display,
+                }))
             continue
         count = estimate = None
         if key in history:
             size, price = history[key]
             count = int((missing / size).to_integral_value(rounding=ROUND_CEILING))
             estimate = int((count * price).to_integral_value(rounding=ROUND_HALF_UP))
-        items.append({**row, "required": str(row["required"]), "owned": str(owned),
+        items.append({**row, **display, "required": str(row["required"]), "owned": str(owned),
                       "remaining": str(missing), "packages": count, "estimated_cents": estimate,
                       "checked": False, "source": "plan"})
     if body.save:
@@ -369,7 +382,7 @@ def generate(body: s.Generate, db=Depends(writer)):
                 row.data = {**row.data, "remaining": "0", "checked": False}
         db.add_all(ShoppingItem(data=item) for item in items)
         db.commit()
-    return {"items": items, "unresolved": unresolved,
+    return {"items": [shopping_item_display(item) for item in items], "unresolved": unresolved,
             "already_stocked": already_stocked,
             "planned_count": len(planned),
             "meals_without_ingredients": list(dict.fromkeys(meal.snapshot["title"] for meal in planned
@@ -382,12 +395,16 @@ def generate(body: s.Generate, db=Depends(writer)):
 def add_item(body: s.ListItemIn, db=Depends(writer)):
     normalize(body.name)
     unit, amount = canonical(body.amount, body.unit, allow_custom=True)
+    display_unit = (body.display_unit or "").strip()
+    if display_unit and canonical(1, display_unit, allow_custom=True)[0] != unit:
+        raise ValueError("The display unit must match the ingredient quantity.")
     row = ShoppingItem(data={"name": body.name.strip(), "unit": unit, "remaining": str(amount),
+                             **({"display_unit": display_unit} if display_unit else {}),
                              "location": body.location.strip() or "Pantry",
                              "checked": False, "source": "manual", "estimated_cents": None})
     db.add(row)
     db.flush()
-    result = record(row)
+    result = shopping_item_display(record(row))
     db.commit()
     return result
 

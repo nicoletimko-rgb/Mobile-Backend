@@ -85,6 +85,8 @@ def demand(meals, *, allow_custom=False):
             key = normalize(item["name"]), unit
             row = rows.setdefault(key, {"name": item["name"], "unit": unit,
                                         "required": Decimal(0), "recipes": []})
+            if allow_custom:
+                row.setdefault("recipe_unit", item["unit"].strip() or "each")
             row["required"] += needed
             if recipe["title"] not in row["recipes"]:
                 row["recipes"].append(recipe["title"])

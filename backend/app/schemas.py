@@ -102,6 +102,7 @@ class ListItemIn(BaseModel):
     amount: Decimal = Field(gt=0, max_digits=21, decimal_places=12)
     unit: str
     location: str = Field(default="Pantry", max_length=80)
+    display_unit: Optional[str] = None
 
 
 class Checked(BaseModel):
