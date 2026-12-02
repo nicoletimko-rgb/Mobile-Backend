@@ -67,6 +67,29 @@ def test_recipe_sources(client):
     assert client.get(path + "/photo").status_code == 404
 
 
+def test_checked_shopping_trip_moves_items_to_inventory(client):
+    milk, eggs, apples = [
+        post(client, "/shopping-list", {"name": name, "amount": "2", "unit": unit})
+        for name, unit in [("Milk", "cup"), ("Eggs", "each"), ("Apples", "each")]
+    ]
+    for item in (milk, eggs):
+        response = client.patch(f"/api/v1/shopping-list-items/{item['id']}", json={"checked": True})
+        assert response.status_code == 200
+    draft = {"key": "checked", "date": "2026-12-01",
+             "items": [{"id": milk["id"], "expires": "2026-12-05", "line_cents": 325}, {"id": eggs["id"]}]}
+    post(client, "/shopping-trips/checked", {**draft, "items": draft["items"] + [{"id": apples["id"]}]}, 409)
+    assert get(client, "/inventory") == []
+    trip = post(client, "/shopping-trips/checked", draft)
+    assert post(client, "/shopping-trips/checked", draft) == trip
+    assert trip["request"]["total_cents"] == 325
+    assert [item["name"] for item in trip["request"]["items"]] == ["Milk"]
+    assert get(client, "/shopping-list") == [apples]
+    lots = {lot["name"]: lot for lot in get(client, "/inventory")}
+    assert lots["Milk"]["expires"] == "2026-12-05"
+    assert lots["Milk"]["remaining"] == milk["remaining"]
+    assert lots["Eggs"]["expires"] is None
+
+
 def test_receipt_trip_counts_toward_spending(client):
     photo = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2ZkAAAAASUVORK5CYII="
     draft = {"key": "receipt", "date": "2026-12-01", "total_cents": 2345, "receipt_base64": photo}

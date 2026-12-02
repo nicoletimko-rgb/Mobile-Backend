@@ -129,6 +129,18 @@ class TripIn(BaseModel):
     total_cents: int = Field(ge=0)
 
 
+class CheckedPurchase(BaseModel):
+    id: int
+    expires: Optional[date] = None
+    line_cents: Optional[int] = Field(default=None, ge=0)
+
+
+class CheckedTripIn(BaseModel):
+    key: str = Field(min_length=1, max_length=100)
+    date: date
+    items: List[CheckedPurchase] = Field(min_length=1)
+
+
 class ReceiptTripIn(BaseModel):
     key: str = Field(min_length=1, max_length=100)
     date: date

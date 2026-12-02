@@ -424,8 +424,49 @@ def checkout(body: s.TripIn, db=Depends(writer)):
     return result
 
 
+@app.post(API + "/shopping-trips/checked", status_code=201)
+def checkout_checked(body: s.CheckedTripIn, db=Depends(writer)):
+    submission = body.model_dump(mode="json")
+    existing = db.scalar(select(Trip).where(Trip.key == body.key))
+    if existing:
+        if existing.data.get("checked_submission") != submission:
+            raise HTTPException(409, "This submission key was already used with different details.")
+        return trip_record(existing)
+
+    if len({item.id for item in body.items}) != len(body.items):
+        raise ValueError("Each checked item can be purchased once per trip.")
+    total = sum(item.line_cents or 0 for item in body.items)
+    request = {"date": body.date.isoformat(), "total_cents": total, "store": "Grocery trip",
+               "items": [], "tax_cents": 0, "discount_cents": 0}
+    trip = Trip(key=body.key, date=body.date, total_cents=total,
+                data={"request": request, "subtotal_cents": total, "checked_submission": submission})
+    db.add(trip)
+    db.flush()
+    priced_items = []
+    for item in body.items:
+        row = find(db, ShoppingItem, item.id)
+        data = row.data
+        amount = Decimal(data["remaining"])
+        if not data["checked"] or amount <= 0:
+            raise HTTPException(409, "The shopping list changed. Refresh it before finishing your trip.")
+        add_lot(db, data["name"], amount, data["unit"], "Pantry", body.date,
+                expires=item.expires, trip_id=trip.id)
+        if item.line_cents is not None:
+            priced_items.append({
+                "name": data["name"], "unit": data["unit"], "quantity": "1",
+                "package_size": str(amount), "line_cents": item.line_cents,
+                "category": "Other", "inventory": True, "list_id": row.id, "location": "Pantry",
+            })
+        row.data = {**data, "remaining": "0", "checked": False, "estimated_cents": None, "packages": None}
+    trip.data = {**trip.data, "request": {**request, "items": priced_items}}
+    result = trip_record(trip)
+    db.commit()
+    return result
+
+
 def trip_record(row):
-    return {"id": row.id, **{key: value for key, value in row.data.items() if key != "receipt_base64"},
+    return {"id": row.id, **{key: value for key, value in row.data.items()
+                             if key not in ("receipt_base64", "checked_submission")},
             **({"has_receipt": True} if row.data.get("receipt_base64") else {})}
 
 
