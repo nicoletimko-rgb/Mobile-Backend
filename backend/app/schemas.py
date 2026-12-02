@@ -141,12 +141,10 @@ class CheckedTripIn(BaseModel):
     key: str = Field(min_length=1, max_length=100)
     date: date
     items: List[CheckedPurchase] = Field(min_length=1)
+    total_cents: Optional[int] = Field(default=None, ge=0)
 
 
-class ReceiptTripIn(BaseModel):
-    key: str = Field(min_length=1, max_length=100)
-    date: date
-    total_cents: int = Field(ge=0)
+class ReceiptPhotoIn(BaseModel):
     receipt_base64: Optional[str] = Field(default=None, max_length=6_990_508)
 
     @field_validator("receipt_base64")
@@ -162,6 +160,16 @@ class ReceiptTripIn(BaseModel):
         if len(photo) > 5 * 1024 * 1024:
             raise ValueError("Choose a receipt photo under 5 MB.")
         return value
+
+
+class ReceiptTripIn(ReceiptPhotoIn):
+    key: str = Field(min_length=1, max_length=100)
+    date: date
+    total_cents: int = Field(ge=0)
+
+
+class TripUpdate(ReceiptPhotoIn):
+    total_cents: Optional[int] = Field(default=None, ge=0)
 
 
 class BudgetIn(BaseModel):

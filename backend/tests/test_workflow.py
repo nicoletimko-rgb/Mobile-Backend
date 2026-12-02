@@ -149,6 +149,25 @@ def test_checked_shopping_trip_moves_items_to_inventory(client):
 
 # Once ground beef is stored in pounds, a later 8 oz purchase becomes a 0.5 lb lot
 # Grocery planning sees the combined stock.
+@pytest.mark.parametrize(("prices", "total", "expected"), [
+    ({}, {}, 0),
+    ({"line_cents": 325}, {}, 325),
+    ({}, {"total_cents": 500}, 500),
+    ({"line_cents": 325}, {"total_cents": 500}, 500),
+])
+def test_checked_trip_optional_prices_and_total(client, prices, total, expected):
+    item = post(client, "/shopping-list", {"name": "Eggs", "amount": "2", "unit": "carton"})
+    response = client.patch(f"/api/v1/shopping-list-items/{item['id']}", json={"checked": True})
+    assert response.status_code == 200
+    draft = {"key": "trip", "date": "2026-12-01", "items": [{"id": item["id"], **prices}], **total}
+    trip = post(client, "/shopping-trips/checked", draft)
+    assert post(client, "/shopping-trips/checked", draft) == trip
+    assert trip["request"]["total_cents"] == expected
+    assert trip["subtotal_cents"] == prices.get("line_cents", 0)
+    assert len(get(client, "/inventory")) == 1
+    assert get(client, "/analytics/spending?start=2026-12-01&end=2026-12-01")["total_cents"] == expected
+
+
 def test_checkout_reuses_inventory_units_for_later_purchases(client):
     day = "2026-12-02"
     for key, amount, unit in [("first", "1", "lb"), ("second", "8", "oz")]:
@@ -201,6 +220,30 @@ def test_trip_without_receipt_photo_counts_toward_spending(client):
     spending = get(client, "/analytics/spending?start=2026-11-30&end=2026-12-06")
     assert spending["daily"] == {"2026-12-01": 5000}
     assert spending["total_cents"] == 5000
+    assert spending["trip_count"] == 1
+
+
+def test_update_trip_total_and_attach_missing_photo(client):
+    draft = {"key": "trip-to-edit", "date": "2026-12-01", "total_cents": 5000}
+    trip = post(client, "/shopping-trips/receipts", draft)
+    trip_path = f"/api/v1/shopping-trips/{trip['id']}"
+    photo = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2ZkAAAAASUVORK5CYII="
+    assert client.patch(trip_path, json={"receipt_base64": "bad photo"}).status_code == 422
+
+    response = client.patch(trip_path, json={"receipt_base64": photo})
+    assert response.status_code == 200
+    assert response.json()["has_receipt"]
+    assert response.json()["request"]["total_cents"] == 5000
+    assert client.get(trip_path + "/receipt").content == b64decode(photo)
+
+    response = client.patch(trip_path, json={"total_cents": 6300})
+    assert response.status_code == 200
+    assert response.json()["has_receipt"]
+    assert post(client, "/shopping-trips/receipts", draft) == response.json()
+    assert get(client, "/shopping-trips") == [response.json()]
+    assert response.json()["request"]["total_cents"] == 6300
+    spending = get(client, "/analytics/spending?start=2026-11-30&end=2026-12-06")
+    assert spending["total_cents"] == 6300
     assert spending["trip_count"] == 1
 
 

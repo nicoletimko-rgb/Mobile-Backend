@@ -465,6 +465,8 @@ def checkout(body: s.TripIn, db=Depends(writer)):
 @app.post(API + "/shopping-trips/checked", status_code=201)
 def checkout_checked(body: s.CheckedTripIn, db=Depends(writer)):
     submission = body.model_dump(mode="json")
+    if body.total_cents is None:
+        del submission["total_cents"]
     existing = db.scalar(select(Trip).where(Trip.key == body.key))
     if existing:
         if existing.data.get("checked_submission") != submission:
@@ -473,11 +475,12 @@ def checkout_checked(body: s.CheckedTripIn, db=Depends(writer)):
 
     if len({item.id for item in body.items}) != len(body.items):
         raise ValueError("Each checked item can be purchased once per trip.")
-    total = sum(item.line_cents or 0 for item in body.items)
+    subtotal = sum(item.line_cents or 0 for item in body.items)
+    total = body.total_cents if body.total_cents is not None else subtotal
     request = {"date": body.date.isoformat(), "total_cents": total, "store": "Grocery trip",
                "items": [], "tax_cents": 0, "discount_cents": 0}
     trip = Trip(key=body.key, date=body.date, total_cents=total,
-                data={"request": request, "subtotal_cents": total, "checked_submission": submission})
+                data={"request": request, "subtotal_cents": subtotal, "checked_submission": submission})
     db.add(trip)
     db.flush()
     priced_items = []
@@ -504,8 +507,8 @@ def checkout_checked(body: s.CheckedTripIn, db=Depends(writer)):
 
 
 def trip_record(row):
-    return {"id": row.id, **{key: value for key, value in row.data.items()
-                             if key not in ("receipt_base64", "checked_submission")},
+    return {"id": row.id, "subtotal_cents": row.data["subtotal_cents"],
+            "request": {**row.data["request"], "total_cents": row.total_cents},
             **({"has_receipt": True} if row.data.get("receipt_base64") else {})}
 
 
@@ -515,7 +518,8 @@ def create_receipt_trip(body: s.ReceiptTripIn, db=Depends(writer)):
                "store": "Receipt", "items": [], "tax_cents": 0, "discount_cents": 0}
     row = db.scalar(select(Trip).where(Trip.key == body.key))
     if row:
-        if row.data["request"] != request or row.data.get("receipt_base64") != body.receipt_base64:
+        original_photo = None if row.data.get("receipt_added_later") else row.data.get("receipt_base64")
+        if row.data["request"] != request or original_photo != body.receipt_base64:
             raise HTTPException(409, "This submission key was already used with different details.")
         return trip_record(row)
     row = Trip(key=body.key, date=body.date, total_cents=body.total_cents,
@@ -524,6 +528,22 @@ def create_receipt_trip(body: s.ReceiptTripIn, db=Depends(writer)):
     db.add(row)
     db.flush()
     result = trip_record(row)
+    db.commit()
+    return result
+
+
+@app.patch(API + "/shopping-trips/{identifier}")
+def update_trip(identifier: int, body: s.TripUpdate, db=Depends(writer)):
+    trip = find(db, Trip, identifier)
+    if body.receipt_base64 is not None:
+        existing = trip.data.get("receipt_base64")
+        if existing and existing != body.receipt_base64:
+            raise HTTPException(409, "This trip already has a receipt photo.")
+        if not existing:
+            trip.data = {**trip.data, "receipt_base64": body.receipt_base64, "receipt_added_later": True}
+    if body.total_cents is not None:
+        trip.total_cents = body.total_cents
+    result = trip_record(trip)
     db.commit()
     return result
 
@@ -575,13 +595,19 @@ def spending(start: date, end: date, db=Depends(session)):
         stores[body["store"]] = stores.get(body["store"], 0) + row.total_cents
         day = row.date.isoformat()
         daily[day] = daily.get(day, 0) + row.total_cents
+        item_total = 0
         for item in body["items"]:
             category = item["category"]
             categories[category] = categories.get(category, 0) + item["line_cents"]
+            item_total += item["line_cents"]
         adjustment = body["tax_cents"] - body["discount_cents"]
         if adjustment:
             label = "Tax and discounts"
             categories[label] = categories.get(label, 0) + adjustment
+        unallocated = row.total_cents - item_total - adjustment
+        if unallocated:
+            label = "Unallocated trip spending"
+            categories[label] = categories.get(label, 0) + unallocated
     budget = None
     if start == week_start(start) and end == start + timedelta(days=6):
         budget = db.get(Budget, budget_key("week", start))
