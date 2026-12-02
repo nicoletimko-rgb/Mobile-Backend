@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from . import schemas as s
 from .db import Budget, Cooking, Lot, Meal, Recipe, ShoppingItem, StockEvent, Trip, engine
-from .services.quantities import canonical, demand, normalize, stock_totals
+from .services.quantities import canonical, demand, normalize, stock_totals, unit_info
 from .services.recommendations import rank
 
 app = FastAPI(title="From Scratch", version="0.1.0", openapi_url="/api/v1/openapi.json")
@@ -72,17 +72,25 @@ def stock_change(db, lot, amount, kind, source=None):
                       created=datetime.now(timezone.utc).isoformat()))
 
 
-def add_lot(db, name, amount, unit, location, purchased, expires=None, trip_id=None):
+def add_lot(db, name, amount, unit, location, purchased, expires=None, trip_id=None, preferred_unit=None):
     if expires and expires < purchased:
         raise ValueError("Expiration precedes the purchase date.")
-    unit, amount = canonical(amount, unit, allow_custom=True)
+    dimension, amount = canonical(amount, unit, allow_custom=True)
     if amount <= 0:
         raise ValueError("Quantity is too small.")
-    lot = Lot(name=name.strip(), ingredient=normalize(name), unit=unit, remaining="0",
+    ingredient = normalize(name)
+    unit = preferred_unit or dimension
+    existing_units = db.scalars(select(Lot.unit).where(Lot.ingredient == ingredient).order_by(Lot.id))
+    for existing_unit in existing_units:
+        if unit_info(existing_unit, allow_custom=True)[0] == dimension:
+            unit = existing_unit
+            break
+    _, factor = unit_info(unit, allow_custom=True)
+    lot = Lot(name=name.strip(), ingredient=ingredient, unit=unit, remaining="0",
               location=location, purchased=purchased, expires=expires, trip_id=trip_id)
     db.add(lot)
     db.flush()
-    stock_change(db, lot, amount, "purchase" if trip_id else "correction")
+    stock_change(db, lot, amount / factor, "purchase" if trip_id else "correction")
     return lot
 
 
@@ -277,13 +285,18 @@ def cook(body: s.CookingIn, db=Depends(writer)):
     deductions = []
     for item in body.deductions:
         unit, to_use = canonical(item.amount, item.unit)
-        lots = db.scalars(select(Lot).where(Lot.ingredient == normalize(item.name), Lot.unit == unit)
+        lots = db.scalars(select(Lot).where(Lot.ingredient == normalize(item.name))
                          .order_by(Lot.expires.is_(None), Lot.expires, Lot.purchased, Lot.id))
         for lot in lots:
-            used = min(Decimal(lot.remaining), to_use)
+            lot_unit, available = canonical(lot.remaining, lot.unit, allow_custom=True)
+            if lot_unit != unit:
+                continue
+            used = min(available, to_use)
             if used:
-                stock_change(db, lot, -used, "use", f"cooking:{row.id}")
-                deductions.append({"lot_id": lot.id, "amount": str(used)})
+                _, factor = unit_info(lot.unit, allow_custom=True)
+                lot_amount = Decimal(lot.remaining) if used == available else used / factor
+                stock_change(db, lot, -lot_amount, "use", f"cooking:{row.id}")
+                deductions.append({"lot_id": lot.id, "amount": str(lot_amount)})
                 to_use -= used
             if not to_use:
                 break
@@ -343,7 +356,7 @@ def shopping_item_display(data):
     unit = data.get("display_unit")
     if not unit or unit == data["unit"]:
         return data
-    _, factor = canonical(1, unit, allow_custom=True)
+    _, factor = unit_info(unit, allow_custom=True)
     return {**data, **{f"display_{field}": str(Decimal(data[field]) / factor)
                       for field in ("remaining", "required", "owned") if field in data}}
 
@@ -395,11 +408,11 @@ def generate(body: s.Generate, db=Depends(writer)):
 def add_item(body: s.ListItemIn, db=Depends(writer)):
     normalize(body.name)
     unit, amount = canonical(body.amount, body.unit, allow_custom=True)
-    display_unit = (body.display_unit or "").strip()
-    if display_unit and canonical(1, display_unit, allow_custom=True)[0] != unit:
+    display_unit = (body.display_unit or body.unit).strip() or unit
+    if unit_info(display_unit, allow_custom=True)[0] != unit:
         raise ValueError("The display unit must match the ingredient quantity.")
     row = ShoppingItem(data={"name": body.name.strip(), "unit": unit, "remaining": str(amount),
-                             **({"display_unit": display_unit} if display_unit else {}),
+                             **({"display_unit": display_unit} if display_unit != unit else {}),
                              "location": body.location.strip() or "Pantry",
                              "checked": False, "source": "manual", "estimated_cents": None})
     db.add(row)
@@ -477,7 +490,7 @@ def checkout_checked(body: s.CheckedTripIn, db=Depends(writer)):
             raise HTTPException(409, "The shopping list changed. Refresh it before finishing your trip.")
         location = data.get("location", "Pantry")
         add_lot(db, data["name"], amount, data["unit"], location, body.date,
-                expires=item.expires, trip_id=trip.id)
+                expires=item.expires, trip_id=trip.id, preferred_unit=data.get("display_unit"))
         if item.line_cents is not None:
             priced_items.append({
                 "name": data["name"], "unit": data["unit"], "quantity": "1",

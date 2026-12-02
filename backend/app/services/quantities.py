@@ -24,24 +24,19 @@ def normalize(name):
     return ALIASES.get(label, label)
 
 
-def unit_info(unit):
+def unit_info(unit, *, allow_custom=False):
     label = unit.strip().lower()
     try:
         dimension, factor = UNITS[UNIT_ALIASES.get(label, label)]
     except KeyError:
+        if allow_custom:
+            return unit.strip() or "each", Decimal(1)
         raise ValueError(f"Unsupported unit: {unit or '(empty)'}.")
     return dimension, Decimal(factor)
 
 
 def canonical(amount, unit, *, allow_custom=False):
-    if allow_custom:
-        unit = unit.strip() or "each"
-    try:
-        dimension, factor = unit_info(unit)
-    except ValueError:
-        if not allow_custom:
-            raise
-        dimension, factor = unit, Decimal(1)
+    dimension, factor = unit_info(unit, allow_custom=allow_custom)
     return dimension, (Decimal(amount) * factor).quantize(PRECISION).normalize()
 
 
@@ -96,5 +91,6 @@ def demand(meals, *, allow_custom=False):
 def stock_totals(lots):
     totals = defaultdict(Decimal)
     for lot in lots:
-        totals[lot.ingredient, lot.unit] += Decimal(lot.remaining)
+        unit, amount = canonical(lot.remaining, lot.unit, allow_custom=True)
+        totals[lot.ingredient, unit] += amount
     return totals

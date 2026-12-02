@@ -137,11 +137,39 @@ def test_checked_shopping_trip_moves_items_to_inventory(client):
     lots = {lot["name"]: lot for lot in get(client, "/inventory")}
     assert lots["Milk"]["expires"] == "2026-12-05"
     assert lots["Milk"]["location"] == "Fridge"
-    assert lots["Milk"]["remaining"] == milk["remaining"]
+    assert lots["Milk"]["unit"] == "cup"
+    assert Decimal(lots["Milk"]["remaining"]) == 2
     assert lots["Eggs"]["expires"] is None
     assert lots["Eggs"]["location"] == "Pantry"
     assert lots["Eggs"]["unit"] == "carton"
     assert get(client, "/analytics/price-history?name=Eggs")[0]["unit"] == "carton"
+
+
+def test_checkout_reuses_inventory_units_for_later_purchases(client):
+    day = "2026-12-02"
+    for key, amount, unit in [("first", "1", "lb"), ("second", "8", "oz")]:
+        item = post(client, "/shopping-list", {"name": "Ground beef", "amount": amount, "unit": unit})
+        assert item["display_unit"] == unit
+        checked = client.patch(f"/api/v1/shopping-list-items/{item['id']}", json={"checked": True})
+        assert checked.status_code == 200
+        post(client, "/shopping-trips/checked", {"key": key, "date": day, "items": [{"id": item["id"]}]})
+    lots = get(client, "/inventory")
+    assert [(lot["unit"], Decimal(lot["remaining"])) for lot in lots] == [
+        ("lb", Decimal("1")), ("lb", Decimal("0.5")),
+    ]
+
+    recipe = post(client, "/recipes", {"title": "Burgers", "servings": "2", "ingredients": [
+        {"name": "Ground beef", "amount": "24", "unit": "oz"},
+    ]})
+    meal = post(client, "/planned-meals", {"date": day, "slot": "Dinner", "servings": "2", "recipe_id": recipe["id"]})
+    result = post(client, "/shopping-lists/generate", {"start": day, "end": day}, 200)
+    assert result["items"] == []
+    assert Decimal(result["already_stocked"][0]["display_owned"]) == 24
+    cooked = post(client, "/cooking-events", {"key": "cook", "meal_id": meal["id"], "servings": "2",
+                  "deductions": [{"name": "Ground beef", "amount": "24", "unit": "oz"}]})
+    assert get(client, "/inventory") == []
+    post(client, f"/cooking-events/{cooked['id']}/reverse", None, 200)
+    assert get(client, "/inventory") == lots
 
 
 def test_receipt_trip_counts_toward_spending(client):
