@@ -67,6 +67,22 @@ def test_recipe_sources(client):
     assert client.get(path + "/photo").status_code == 404
 
 
+def test_sunday_first_meal_plan(client):
+    recipe = post(client, "/recipes", {"title": "Toast", "servings": "1",
+                  "ingredients": [{"name": "Bread", "amount": "1", "unit": "each"}]})
+    dates = ["2026-11-28", "2026-11-29", "2026-12-05", "2026-12-06"]
+    for day in dates:
+        post(client, "/planned-meals", {"date": day, "slot": "Breakfast", "servings": "1",
+             **({"recipe_id": recipe["id"]} if day == dates[1] else {"title": "Oatmeal"})})
+
+    calendar = get(client, "/meal-plans?week=2026-11-29&sunday_first=true")
+    assert [meal["date"] for meal in calendar] == dates[1:3]
+    assert [meal["snapshot"]["title"] for meal in calendar] == ["Toast", "Oatmeal"]
+    assert get(client, "/meal-plans?week=2026-12-01&sunday_first=true") == calendar
+    monday_first = get(client, "/meal-plans?week=2026-12-01")
+    assert [meal["date"] for meal in monday_first] == dates[2:]
+
+
 def test_weekly_workflow(client):
     day = "2026-12-01"
     first = post(client, "/inventory", {"name": "spinach", "amount": "8", "unit": "oz",

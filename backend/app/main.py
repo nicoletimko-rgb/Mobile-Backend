@@ -198,8 +198,8 @@ def meals_between(db, start, end):
 
 
 @app.get(API + "/meal-plans")
-def meals(week: date, db=Depends(session)):
-    start = week_start(week)
+def meals(week: date, sunday_first: bool = False, db=Depends(session)):
+    start = week - timedelta(days=(week.weekday() + 1) % 7) if sunday_first else week_start(week)
     return [serialize(meal) for meal in meals_between(db, start, start + timedelta(days=6))]
 
 
