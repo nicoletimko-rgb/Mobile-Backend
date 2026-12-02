@@ -1,10 +1,20 @@
+from base64 import b64decode
+from binascii import Error
 from datetime import date
 from decimal import Decimal
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Name = str
+
+
+def recipe_photo_type(photo):
+    if photo.startswith(b"\xff\xd8\xff") and photo.endswith(b"\xff\xd9"):
+        return "image/jpeg"
+    if photo.startswith(b"\x89PNG\r\n\x1a\n") and photo.endswith(b"IEND\xaeB`\x82"):
+        return "image/png"
+    raise ValueError("Choose a JPEG or PNG recipe photo.")
 
 
 class StockIn(BaseModel):
@@ -33,12 +43,27 @@ class RecipeIn(BaseModel):
     servings: Decimal = Field(gt=0, max_digits=9, decimal_places=3)
     minutes: int = Field(default=0, ge=0)
     rating: Optional[int] = Field(default=None, ge=1, le=5)
-    ingredients: List[Ingredient] = Field(min_length=1, max_length=100)
+    ingredients: List[Ingredient] = Field(max_length=100)
     instructions: str = ""
     notes: str = ""
     favorite: bool = False
     source_url: str = ""
+    photo_base64: Optional[str] = Field(default=None, max_length=6_990_508)
     archived: bool = False
+
+    @field_validator("photo_base64")
+    @classmethod
+    def validate_photo(cls, value):
+        if value is None:
+            return None
+        try:
+            photo = b64decode(value, validate=True)
+        except Error:
+            raise ValueError("Choose a valid recipe photo.") from None
+        if len(photo) > 5 * 1024 * 1024:
+            raise ValueError("Choose a recipe photo under 5 MB.")
+        recipe_photo_type(photo)
+        return value
 
 
 class MealIn(BaseModel):

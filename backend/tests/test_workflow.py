@@ -1,3 +1,4 @@
+from base64 import b64decode
 from decimal import Decimal
 
 import pytest
@@ -38,6 +39,32 @@ def test_quantities():
     assert parse_amount("3–4") is None
     assert canonical("1", "oz") == ("g", Decimal("28.349523125"))
     assert canonical("1", "fl oz") == ("mL", Decimal("29.5735295625"))
+
+
+def test_recipe_sources(client):
+    draft = {"title": "Pancakes", "servings": "2", "ingredients": []}
+    link = "https://example.com/pancakes"
+    post(client, "/recipes", draft, 422)
+    post(client, "/recipes", {**draft, "source_url": "file:///pancakes"}, 422)
+    linked = post(client, "/recipes", {**draft, "source_url": link})
+    assert linked["source_url"] == link
+
+    photo = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2ZkAAAAASUVORK5CYII="
+    post(client, "/recipes", {**draft, "photo_base64": "AAAA"}, 422)
+    attached = post(client, "/recipes", {**draft, "photo_base64": photo})
+    path = f"/api/v1/recipes/{attached['id']}"
+    assert attached["has_photo"]
+    assert "photo_base64" not in get(client, "/recipes")[0]
+    assert client.put(path, json={**attached, "favorite": True}).json()["has_photo"]
+    response = client.get(path + "/photo")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    assert response.content == b64decode(photo)
+
+    removed = client.put(path, json={**attached, "source_url": link, "photo_base64": None})
+    assert removed.status_code == 200
+    assert not removed.json()["has_photo"]
+    assert client.get(path + "/photo").status_code == 404
 
 
 def test_weekly_workflow(client):

@@ -1,9 +1,11 @@
+from base64 import b64decode
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from pydantic import HttpUrl
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -119,17 +121,37 @@ def adjust_stock(identifier: int, body: s.Adjustment, db=Depends(writer)):
 
 @app.get(API + "/recipes")
 def recipes(q: str = "", db=Depends(session)):
-    rows = [record(row) for row in db.scalars(select(Recipe))
+    rows = [recipe_record(row) for row in db.scalars(select(Recipe))
             if not row.data["archived"] and q.casefold() in row.data["title"].casefold()]
     return sorted(rows, key=lambda row: row["title"].casefold())
 
 
-def recipe_data(body):
+def recipe_record(row):
+    photo = row.data.get("photo_base64")
+    return {"id": row.id, **{key: value for key, value in row.data.items() if key != "photo_base64"},
+            "has_photo": bool(photo)}
+
+
+def recipe_data(body, existing=None):
     if not body.title.strip():
         raise ValueError("Enter a recipe title.")
+    previous = existing or {}
+    data = body.model_dump(mode="json")
+    data["source_url"] = body.source_url.strip()
+    if data["source_url"] and data["source_url"] != previous.get("source_url"):
+        try:
+            if not data["source_url"].lower().startswith(("https://", "http://")):
+                raise ValueError
+            HttpUrl(data["source_url"])
+        except ValueError:
+            raise ValueError("Enter a recipe link starting with http:// or https://.") from None
+    if "photo_base64" not in body.model_fields_set:
+        data["photo_base64"] = previous.get("photo_base64")
+    if not body.ingredients and not (data["source_url"] or data["photo_base64"]):
+        raise ValueError("Add an ingredient, a recipe link, or a photo.")
     for item in body.ingredients:
         normalize(item.name)
-    return body.model_dump(mode="json")
+    return data
 
 
 @app.post(API + "/recipes", status_code=201)
@@ -137,21 +159,30 @@ def create_recipe(body: s.RecipeIn, db=Depends(writer)):
     row = Recipe(data=recipe_data(body))
     db.add(row)
     db.flush()
-    result = record(row)
+    result = recipe_record(row)
     db.commit()
     return result
 
 
 @app.get(API + "/recipes/{identifier}")
 def get_recipe(identifier: int, db=Depends(session)):
-    return record(find(db, Recipe, identifier))
+    return recipe_record(find(db, Recipe, identifier))
+
+
+@app.get(API + "/recipes/{identifier}/photo")
+def get_recipe_photo(identifier: int, db=Depends(session)):
+    photo = find(db, Recipe, identifier).data.get("photo_base64")
+    if not photo:
+        raise HTTPException(404, "Recipe photo not found.")
+    image = b64decode(photo)
+    return Response(image, media_type=s.recipe_photo_type(image), headers={"Cache-Control": "no-store"})
 
 
 @app.put(API + "/recipes/{identifier}")
 def edit_recipe(identifier: int, body: s.RecipeIn, db=Depends(writer)):
     row = find(db, Recipe, identifier)
-    row.data = recipe_data(body)
-    result = record(row)
+    row.data = recipe_data(body, row.data)
+    result = recipe_record(row)
     db.commit()
     return result
 
@@ -179,7 +210,8 @@ def create_meal(body: s.MealIn, db=Depends(writer)):
             raise ValueError("Enter a meal title or choose a recipe.")
         snapshot = {"title": body.title.strip(), "ingredients": [], "servings": str(body.servings)}
     else:
-        snapshot = find(db, Recipe, body.recipe_id).data
+        snapshot = {key: value for key, value in find(db, Recipe, body.recipe_id).data.items()
+                    if key != "photo_base64"}
         if snapshot["archived"]:
             raise HTTPException(409, "That recipe is archived.")
     row = Meal(date=body.date, recipe_id=body.recipe_id, snapshot=snapshot,
